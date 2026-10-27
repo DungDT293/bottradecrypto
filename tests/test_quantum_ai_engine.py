@@ -225,4 +225,14 @@ def test_4h_macro_trend_alignment_shield():
     assert setup_aligned is not None
     assert setup_aligned["direction"] == "LONG"
 
+    # 4. Test: When 4H is BEARISH, a valid SHORT setup is approved (Fixes bug where BEARISH 4H blocked all shorts)
+    short_data_bearish_4h = dict(short_data_bullish_4h)
+    short_data_bearish_4h["trend_4h"] = "BEARISH"
+    setup_short_aligned = engine.evaluate_quantum_85pct_confluence(short_data_bearish_4h)
+    assert setup_short_aligned is not None, "SHORT setup MUST be approved when 4H trend is BEARISH"
+    assert setup_short_aligned["direction"] == "SHORT"
+    assert setup_short_aligned["has_setup"] is True
+    assert setup_short_aligned["estimated_rr"] >= 2.0
+
+
 

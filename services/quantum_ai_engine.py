@@ -341,6 +341,7 @@ class QuantumAIEngine:
             return {
                 "symbol": symbol,
                 "current_price": current_p,
+                "open": last_open,
                 "ema20": ema20,
                 "ema50": ema50,
                 "ema_4h_20": ema_4h_20,
@@ -412,183 +413,175 @@ class QuantumAIEngine:
         # ==============================================================
         # 1. 85%+ BOTTOM CATCH (BẮT ĐÁY ĐA HỢP LƯU - LONG)
         # ==============================================================
-        # 4H Macro Trend Shield: Chặn tuyệt đối bắt đáy LONG khi khung 4H đang Giảm
-        if trend_4h == "BEARISH":
-            return None
-
-        # Trend Bias & Falling Knife Shield:
-        # Nếu nến 1H đang là xu hướng Giảm mạnh (p < ema20 và ema20 < ema50):
-        # BẮT BUỘC phải có Phân kỳ dương RSI HOẶC nến Pinbar rút chân mạnh (lw_r >= 0.40)
-        is_strong_downtrend = (p < ema20 and ema20 < ema50)
-        has_bull_div = div.get("bullish_divergence", False)
-        if is_strong_downtrend and not has_bull_div and lw_r < 0.40:
-            return None
-
-        long_confluences: List[str] = []
-        
-        # Confluence 1: Stop Hunt Liquidity Sweep of Swing Low (Strict)
-        if sweep.get("bull_sweep"):
-            long_confluences.append(f"Quét thanh khoản đáy (Wick={lw_r*100:.0f}%)")
-            
-        # Confluence 2: Momentum Exhaustion (GỘP NHÓM ĐỘNG LƯỢNG - LOẠI BỎ HỢP LƯU ẢO)
-        if has_bull_div:
-            long_confluences.append(f"Phân kỳ dương RSI (RSI={rsi:.1f})")
-        elif rsi <= 35.0 or pct_b <= 0.15 or k_stoch <= 22.0:
-            long_confluences.append(f"Động lượng quá bán cực hạn (RSI={rsi:.1f}, %B={pct_b:.2f})")
-            
-        # Confluence 3: Order Block Retest (Smart Money OB thực thụ)
-        bull_ob = ob.get("bull_ob")
-        if bull_ob and p <= bull_ob["top"] * 1.01 and p >= bull_ob["bottom"] * 0.99:
-            long_confluences.append("Retest Order Block Smart Money tăng giá")
-            
-        # Confluence 4: Volume Absorption
-        if vol_r >= 1.35:
-            long_confluences.append(f"Volume gom hàng x{vol_r:.1f} lần TB")
-
-        # Confluence 5: Price Action Reversal Candlestick Confirmation (Pinbar >= 40%)
-        if lw_r >= 0.40 and p >= m.get("open", p):
-            long_confluences.append(f"Nến xanh rút chân Pinbar hấp thụ (Râu={lw_r*100:.0f}%)")
-
-        if len(long_confluences) >= 4:
-            # Calibrated Confidence: 4 confluences = 85%, 5 confluences = 90%
-            conf = 90 if len(long_confluences) >= 5 else 85
-            
-            # SL strictly below liquidity sweep wick or recent low with safe buffer (min 1.8 ATR)
-            lowest_ref = sweep.get("lowest_prior", p - atr * 1.8)
-            sl_raw = min(m.get("last_low", p - atr * 1.8), lowest_ref, p - atr * 1.8) - (atr * 0.3)
-            sl = round_to_tick(sl_raw, tick)
-            sl_dist = p - sl
-            if sl_dist <= 0 or sl_dist > p * 0.08:
-                sl_dist = max(atr * 1.5, p * 0.02)
-                sl = round_to_tick(p - sl_dist, tick)
-            elif sl_dist < p * 0.018:
-                sl_dist = max(atr * 1.5, p * 0.02)
-                sl = round_to_tick(p - sl_dist, tick)
+        # 4H Macro Trend Shield: Chỉ xét bắt đáy LONG khi khung 4H KHÔNG phải là BEARISH
+        if trend_4h != "BEARISH":
+            # Trend Bias & Falling Knife Shield:
+            # Nếu nến 1H đang là xu hướng Giảm mạnh (p < ema20 và ema20 < ema50):
+            # BẮT BUỘC phải có Phân kỳ dương RSI HOẶC nến Pinbar rút chân mạnh (lw_r >= 0.40)
+            is_strong_downtrend = (p < ema20 and ema20 < ema50)
+            has_bull_div = div.get("bullish_divergence", False)
+            if not (is_strong_downtrend and not has_bull_div and lw_r < 0.40):
+                long_confluences: List[str] = []
                 
-            tp1 = round_to_tick(p + (sl_dist * 1.60), tick)
-            tp2 = round_to_tick(p + (sl_dist * 2.80), tick)
-            tp3 = round_to_tick(p + (sl_dist * 4.50), tick)
+                # Confluence 1: Stop Hunt Liquidity Sweep of Swing Low (Strict)
+                if sweep.get("bull_sweep"):
+                    long_confluences.append(f"Quét thanh khoản đáy (Wick={lw_r*100:.0f}%)")
+                    
+                # Confluence 2: Momentum Exhaustion (GỘP NHÓM ĐỘNG LƯỢNG - LOẠI BỎ HỢP LƯU ẢO)
+                if has_bull_div:
+                    long_confluences.append(f"Phân kỳ dương RSI (RSI={rsi:.1f})")
+                elif rsi <= 35.0 or pct_b <= 0.15 or k_stoch <= 22.0:
+                    long_confluences.append(f"Động lượng quá bán cực hạn (RSI={rsi:.1f}, %B={pct_b:.2f})")
+                    
+                # Confluence 3: Order Block Retest (Smart Money OB thực thụ)
+                bull_ob = ob.get("bull_ob")
+                if bull_ob and p <= bull_ob["top"] * 1.01 and p >= bull_ob["bottom"] * 0.99:
+                    long_confluences.append("Retest Order Block Smart Money tăng giá")
+                    
+                # Confluence 4: Volume Absorption
+                if vol_r >= 1.35:
+                    long_confluences.append(f"Volume gom hàng x{vol_r:.1f} lần TB")
 
-            safe_lev = min(20, max(10, int(0.75 / (sl_dist / p))))
-            
-            rationale_text = (
-                f"Tín hiệu Bắt Đáy 85%+ (Quantum Confluence {len(long_confluences)}/5 yếu tố): "
-                + " + ".join(long_confluences)
-                + ". Entry tối ưu tại vùng hấp thụ thanh khoản."
-            )
-            return {
-                "has_setup": True,
-                "symbol": sym,
-                "direction": "LONG",
-                "archetype": "SMC_SWEEP_SNIPER" if conf == 90 else "SMC_OB_RETEST",
-                "confidence": conf,
-                "rationale": rationale_text,
-                "entry_price": p,
-                "stop_loss": sl,
-                "take_profit_1": tp1,
-                "take_profit_2": tp2,
-                "take_profit_3": tp3,
-                "estimated_rr": round(2.0 / 1.0, 2),
-                "leverage": safe_lev,
-                "risk_verdict": "APPROVED",
-                "confluences": long_confluences,
-                "source": f"Quantum AI 2.0 (85%+ Bottom Hunter - {len(long_confluences)} Confluences)",
-            }
+                # Confluence 5: Price Action Reversal Candlestick Confirmation (Pinbar >= 40%)
+                if lw_r >= 0.40 and p >= m.get("open", p):
+                    long_confluences.append(f"Nến xanh rút chân Pinbar hấp thụ (Râu={lw_r*100:.0f}%)")
+
+                if len(long_confluences) >= 4:
+                    # Calibrated Confidence: 4 confluences = 85%, 5 confluences = 90%
+                    conf = 90 if len(long_confluences) >= 5 else 85
+                    
+                    # SL strictly below liquidity sweep wick or recent low with safe buffer (min 1.8 ATR)
+                    lowest_ref = sweep.get("lowest_prior", p - atr * 1.8)
+                    sl_raw = min(m.get("last_low", p - atr * 1.8), lowest_ref, p - atr * 1.8) - (atr * 0.3)
+                    sl = round_to_tick(sl_raw, tick)
+                    sl_dist = p - sl
+                    if sl_dist <= 0 or sl_dist > p * 0.08:
+                        sl_dist = max(atr * 1.5, p * 0.02)
+                        sl = round_to_tick(p - sl_dist, tick)
+                    elif sl_dist < p * 0.018:
+                        sl_dist = max(atr * 1.5, p * 0.02)
+                        sl = round_to_tick(p - sl_dist, tick)
+                        
+                    tp1 = round_to_tick(p + (sl_dist * 1.60), tick)
+                    tp2 = round_to_tick(p + (sl_dist * 2.80), tick)
+                    tp3 = round_to_tick(p + (sl_dist * 4.50), tick)
+
+                    safe_lev = min(20, max(10, int(0.75 / (sl_dist / p))))
+                    actual_rr = round(abs(tp2 - p) / max(1e-6, sl_dist), 2)
+                    
+                    rationale_text = (
+                        f"Tín hiệu Bắt Đáy 85%+ (Quantum Confluence {len(long_confluences)}/5 yếu tố): "
+                        + " + ".join(long_confluences)
+                        + ". Entry tối ưu tại vùng hấp thụ thanh khoản."
+                    )
+                    return {
+                        "has_setup": True,
+                        "symbol": sym,
+                        "direction": "LONG",
+                        "archetype": "SMC_SWEEP_SNIPER" if conf == 90 else "SMC_OB_RETEST",
+                        "confidence": conf,
+                        "rationale": rationale_text,
+                        "entry_price": p,
+                        "stop_loss": sl,
+                        "take_profit_1": tp1,
+                        "take_profit_2": tp2,
+                        "take_profit_3": tp3,
+                        "estimated_rr": actual_rr,
+                        "leverage": safe_lev,
+                        "risk_verdict": "APPROVED",
+                        "confluences": long_confluences,
+                        "source": f"Quantum AI 2.0 (85%+ Bottom Hunter - {len(long_confluences)} Confluences)",
+                    }
 
         # ==============================================================
         # 2. 85%+ TOP CATCH (BẮT ĐỈNH ĐA HỢP LƯU - SHORT)
         # ==============================================================
-        # 4H Macro Trend Shield: Chặn tuyệt đối bắt đỉnh SHORT khi khung 4H đang Tăng
-        if trend_4h == "BULLISH":
-            return None
-
-        # Low-Cap Pump & Whale Volume Climax Shield
-        chg_24h = float(m.get("change_24h", 0.0))
-        if vol_r >= 2.5 and (p >= ema20 or chg_24h >= 10.0):
-            # Volume gom mua/bơm đè quá mạnh - Chặn rủi ro cản tàu SHORT
-            return None
-        if chg_24h >= 18.0 and not div.get("bearish_divergence"):
-            # Đà tăng 24h quá nóng (Parabolic) chưa xuất hiện phân kỳ đảo chiều đa khung
-            return None
-
-        # Trend Bias & Parabolic Uptrend Shield:
-        # Nếu nến 1H đang là xu hướng Tăng mạnh (p > ema20 và ema20 > ema50):
-        # BẮT BUỘC phải có Phân kỳ âm RSI HOẶC nến Pinbar bị đè giá từ chối cực mạnh (uw_r >= 0.40)
-        is_strong_uptrend = (p > ema20 and ema20 > ema50)
-        has_bear_div = div.get("bearish_divergence", False)
-        if is_strong_uptrend and not has_bear_div and uw_r < 0.40:
-            return None
-
-        short_confluences: List[str] = []
-        
-        # Confluence 1: Stop Hunt Liquidity Sweep of Swing High (Strict)
-        if sweep.get("bear_sweep"):
-            short_confluences.append(f"Quét thanh khoản đỉnh (Wick={uw_r*100:.0f}%)")
+        # 4H Macro Trend Shield: Chỉ xét bắt đỉnh SHORT khi khung 4H KHÔNG phải là BULLISH
+        if trend_4h != "BULLISH":
+            # Low-Cap Pump & Whale Volume Climax Shield
+            chg_24h = float(m.get("change_24h", 0.0))
+            is_pump_climax = (vol_r >= 2.5 and (p >= ema20 or chg_24h >= 10.0))
+            is_parabolic = (chg_24h >= 18.0 and not div.get("bearish_divergence"))
             
-        # Confluence 2: Momentum Exhaustion (GỘP NHÓM ĐỘNG LƯỢNG - LOẠI BỎ HỢP LƯU ẢO)
-        if has_bear_div:
-            short_confluences.append(f"Phân kỳ âm RSI đảo chiều (RSI={rsi:.1f})")
-        elif rsi >= 65.0 or pct_b >= 0.85 or k_stoch >= 78.0:
-            short_confluences.append(f"Động lượng quá mua cực hạn (RSI={rsi:.1f}, %B={pct_b:.2f})")
-            
-        # Confluence 3: Order Block Retest (Smart Money OB thực thụ)
-        bear_ob = ob.get("bear_ob")
-        if bear_ob and p >= bear_ob["bottom"] * 0.99 and p <= bear_ob["top"] * 1.01:
-            short_confluences.append("Retest Order Block Smart Money xả hàng")
-            
-        # Confluence 4: Volume Climax
-        if vol_r >= 1.35:
-            short_confluences.append(f"Volume xả đè giá x{vol_r:.1f} lần TB")
+            # Trend Bias & Parabolic Uptrend Shield:
+            # Nếu nến 1H đang là xu hướng Tăng mạnh (p > ema20 và ema20 > ema50):
+            # BẮT BUỘC phải có Phân kỳ âm RSI HOẶC nến Pinbar bị đè giá từ chối cực mạnh (uw_r >= 0.40)
+            is_strong_uptrend = (p > ema20 and ema20 > ema50)
+            has_bear_div = div.get("bearish_divergence", False)
+            is_unconfirmed_uptrend = (is_strong_uptrend and not has_bear_div and uw_r < 0.40)
 
-        # Confluence 5: Price Action Reversal Candlestick Confirmation (Pinbar >= 40%)
-        if uw_r >= 0.40 and p <= m.get("open", p):
-            short_confluences.append(f"Nến đỏ bị từ chối đè giá Pinbar (Râu={uw_r*100:.0f}%)")
-
-        if len(short_confluences) >= 4:
-            # Calibrated Confidence: 4 confluences = 85%, 5 confluences = 90%
-            conf = 90 if len(short_confluences) >= 5 else 85
-            
-            # SL strictly above liquidity sweep wick or recent high with safe buffer (min 1.8 ATR)
-            highest_ref = sweep.get("highest_prior", p + atr * 1.8)
-            sl_raw = max(m.get("last_high", p + atr * 1.8), highest_ref, p + atr * 1.8) + (atr * 0.3)
-            sl = round_to_tick(sl_raw, tick)
-            sl_dist = sl - p
-            if sl_dist <= 0 or sl_dist > p * 0.08:
-                sl_dist = max(atr * 1.5, p * 0.02)
-                sl = round_to_tick(p + sl_dist, tick)
-            elif sl_dist < p * 0.018:
-                sl_dist = max(atr * 1.5, p * 0.02)
-                sl = round_to_tick(p + sl_dist, tick)
+            if not is_pump_climax and not is_parabolic and not is_unconfirmed_uptrend:
+                short_confluences: List[str] = []
                 
-            tp1 = round_to_tick(p - (sl_dist * 1.60), tick)
-            tp2 = round_to_tick(p - (sl_dist * 2.80), tick)
-            tp3 = round_to_tick(p - (sl_dist * 4.50), tick)
+                # Confluence 1: Stop Hunt Liquidity Sweep of Swing High (Strict)
+                if sweep.get("bear_sweep"):
+                    short_confluences.append(f"Quét thanh khoản đỉnh (Wick={uw_r*100:.0f}%)")
+                    
+                # Confluence 2: Momentum Exhaustion (GỘP NHÓM ĐỘNG LƯỢNG - LOẠI BỎ HỢP LƯU ẢO)
+                if has_bear_div:
+                    short_confluences.append(f"Phân kỳ âm RSI đảo chiều (RSI={rsi:.1f})")
+                elif rsi >= 65.0 or pct_b >= 0.85 or k_stoch >= 78.0:
+                    short_confluences.append(f"Động lượng quá mua cực hạn (RSI={rsi:.1f}, %B={pct_b:.2f})")
+                    
+                # Confluence 3: Order Block Retest (Smart Money OB thực thụ)
+                bear_ob = ob.get("bear_ob")
+                if bear_ob and p >= bear_ob["bottom"] * 0.99 and p <= bear_ob["top"] * 1.01:
+                    short_confluences.append("Retest Order Block Smart Money xả hàng")
+                    
+                # Confluence 4: Volume Climax
+                if vol_r >= 1.35:
+                    short_confluences.append(f"Volume xả đè giá x{vol_r:.1f} lần TB")
 
-            safe_lev = min(20, max(10, int(0.75 / (sl_dist / p))))
-            
-            rationale_text = (
-                f"Tín hiệu Bắt Đỉnh 85%+ (Quantum Confluence {len(short_confluences)}/5 yếu tố): "
-                + " + ".join(short_confluences)
-                + ". Entry tối ưu tại vùng suy kiệt lực mua."
-            )
-            return {
-                "has_setup": True,
-                "symbol": sym,
-                "direction": "SHORT",
-                "archetype": "SMC_SWEEP_SNIPER" if conf == 90 else "SMC_OB_RETEST",
-                "confidence": conf,
-                "rationale": rationale_text,
-                "entry_price": p,
-                "stop_loss": sl,
-                "take_profit_1": tp1,
-                "take_profit_2": tp2,
-                "take_profit_3": tp3,
-                "estimated_rr": round(2.0 / 1.0, 2),
-                "leverage": safe_lev,
-                "risk_verdict": "APPROVED",
-                "confluences": short_confluences,
-                "source": f"Quantum AI 2.0 (85%+ Top Hunter - {len(short_confluences)} Confluences)",
-            }
+                # Confluence 5: Price Action Reversal Candlestick Confirmation (Pinbar >= 40%)
+                if uw_r >= 0.40 and p <= m.get("open", p):
+                    short_confluences.append(f"Nến đỏ bị từ chối đè giá Pinbar (Râu={uw_r*100:.0f}%)")
+
+                if len(short_confluences) >= 4:
+                    # Calibrated Confidence: 4 confluences = 85%, 5 confluences = 90%
+                    conf = 90 if len(short_confluences) >= 5 else 85
+                    
+                    # SL strictly above liquidity sweep wick or recent high with safe buffer (min 1.8 ATR)
+                    highest_ref = sweep.get("highest_prior", p + atr * 1.8)
+                    sl_raw = max(m.get("last_high", p + atr * 1.8), highest_ref, p + atr * 1.8) + (atr * 0.3)
+                    sl = round_to_tick(sl_raw, tick)
+                    sl_dist = sl - p
+                    if sl_dist <= 0 or sl_dist > p * 0.08:
+                        sl_dist = max(atr * 1.5, p * 0.02)
+                        sl = round_to_tick(p + sl_dist, tick)
+                    elif sl_dist < p * 0.018:
+                        sl_dist = max(atr * 1.5, p * 0.02)
+                        sl = round_to_tick(p + sl_dist, tick)
+                        
+                    tp1 = round_to_tick(p - (sl_dist * 1.60), tick)
+                    tp2 = round_to_tick(p - (sl_dist * 2.80), tick)
+                    tp3 = round_to_tick(p - (sl_dist * 4.50), tick)
+
+                    safe_lev = min(20, max(10, int(0.75 / (sl_dist / p))))
+                    actual_rr = round(abs(p - tp2) / max(1e-6, sl_dist), 2)
+                    
+                    rationale_text = (
+                        f"Tín hiệu Bắt Đỉnh 85%+ (Quantum Confluence {len(short_confluences)}/5 yếu tố): "
+                        + " + ".join(short_confluences)
+                        + ". Entry tối ưu tại vùng suy kiệt lực mua."
+                    )
+                    return {
+                        "has_setup": True,
+                        "symbol": sym,
+                        "direction": "SHORT",
+                        "archetype": "SMC_SWEEP_SNIPER" if conf == 90 else "SMC_OB_RETEST",
+                        "confidence": conf,
+                        "rationale": rationale_text,
+                        "entry_price": p,
+                        "stop_loss": sl,
+                        "take_profit_1": tp1,
+                        "take_profit_2": tp2,
+                        "take_profit_3": tp3,
+                        "estimated_rr": actual_rr,
+                        "leverage": safe_lev,
+                        "risk_verdict": "APPROVED",
+                        "confluences": short_confluences,
+                        "source": f"Quantum AI 2.0 (85%+ Top Hunter - {len(short_confluences)} Confluences)",
+                    }
 
         return None
 
