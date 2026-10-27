@@ -30,11 +30,6 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "windows": {
-      "nsis": {
-        "installerHooks": "windows/hooks.nsh"
-      }
-    },
     "resources": [
       "config.yaml"
     ],
