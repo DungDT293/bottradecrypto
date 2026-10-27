@@ -1483,11 +1483,15 @@ def create_api_router(
             "margin_mode": config.risk.margin_mode.value,
             "entry_range_policy": config.execution.entry_range_policy.value,
             "multi_tp_default_weight_mode": config.execution.multi_tp_default_weight_mode.value,
-            "tp1_target_weight_pct": float(getattr(config.execution, "tp1_target_weight_pct", Decimal("35.0"))),
+            "tp1_target_weight_pct": float(getattr(config.execution, "tp1_target_weight_pct", Decimal("50.0"))),
             "breakeven_after_tp1": bool(config.risk.breakeven_after_tp1_default),
-            "sl_buffer_pct": float(getattr(config.risk, "sl_buffer_pct", Decimal("1.0"))),
-            "max_active_signals": int(getattr(config.risk, "max_active_signals", 5)),
-            "max_total_open_risk_pct": float(getattr(config.risk, "max_total_open_risk_pct", Decimal("150.0"))),
+            "sl_buffer_pct": float(getattr(config.risk, "sl_buffer_pct", Decimal("0.3"))),
+            "max_active_signals": int(getattr(config.risk, "max_active_signals", 3)),
+            "max_total_open_risk_pct": float(getattr(config.risk, "max_total_open_risk_pct", Decimal("6.0"))),
+            "fee_buffer_pct": float(getattr(config.risk, "fee_buffer_pct", Decimal("0.15"))),
+            "breakeven_offset_pct": float(getattr(config.execution, "breakeven_offset_pct", Decimal("0.15"))),
+            "min_rr_tp1": float(getattr(config.execution, "min_rr_tp1", Decimal("1.50"))),
+            "notional_cap_mult": 1.50,
             "daily_profit_target_enabled": bool(getattr(config.risk, "daily_profit_target_enabled", True)),
             "daily_profit_target_usdt": float(getattr(config.risk, "daily_profit_target_usdt", Decimal("8.0"))),
             "basket_trailing_enabled": bool(getattr(config.risk, "basket_trailing_enabled", True)),
@@ -1504,12 +1508,15 @@ def create_api_router(
         entry_range_policy: str
         multi_tp_default_weight_mode: str
         margin_mode: Optional[str] = "CROSSED"
-        tp1_target_weight_pct: Optional[float] = 35.0
+        tp1_target_weight_pct: Optional[float] = 50.0
         breakeven_after_tp1: Optional[bool] = True
-        sl_buffer_pct: Optional[float] = 1.0
-        max_active_signals: Optional[int] = 5
+        sl_buffer_pct: Optional[float] = 0.3
+        max_active_signals: Optional[int] = 3
         ferrari_mode_enabled: Optional[bool] = False
         max_total_open_risk_pct: Optional[float] = None
+        fee_buffer_pct: Optional[float] = 0.15
+        breakeven_offset_pct: Optional[float] = 0.15
+        min_rr_tp1: Optional[float] = 1.50
         daily_profit_target_enabled: Optional[bool] = None
         daily_profit_target_usdt: Optional[float] = None
         basket_trailing_enabled: Optional[bool] = None
@@ -1598,6 +1605,12 @@ def create_api_router(
             config.risk.breakeven_after_tp1_default = bool(body.breakeven_after_tp1)
         if body.sl_buffer_pct is not None:
             config.risk.sl_buffer_pct = Decimal(str(body.sl_buffer_pct))
+        if body.fee_buffer_pct is not None:
+            config.risk.fee_buffer_pct = Decimal(str(body.fee_buffer_pct))
+        if body.breakeven_offset_pct is not None:
+            config.execution.breakeven_offset_pct = Decimal(str(body.breakeven_offset_pct))
+        if body.min_rr_tp1 is not None:
+            config.execution.min_rr_tp1 = Decimal(str(body.min_rr_tp1))
         if body.max_active_signals is not None:
             if body.max_active_signals < 1 or body.max_active_signals > 50:
                 raise HTTPException(status_code=400, detail=make_error_response("INVALID_ACTIVE_SIGNALS", "max_active_signals phải trong khoảng 1-50."))
@@ -1606,26 +1619,32 @@ def create_api_router(
         if body.ferrari_mode_enabled is not None:
             config.ferrari_mode_enabled = bool(body.ferrari_mode_enabled)
             if config.ferrari_mode_enabled:
-                config.risk.max_leverage = 40
-                config.risk.default_leverage = 35
-                config.risk.max_total_open_risk_pct = Decimal("150.0")
-                config.risk.max_margin_per_trade_pct = Decimal("15.0")
-                config.risk.risk_per_signal_pct = Decimal("5.0")
-                config.risk.max_active_signals = 20
+                config.risk.max_leverage = 30
+                config.risk.default_leverage = 20
+                config.risk.max_total_open_risk_pct = Decimal("7.5")
+                config.risk.max_margin_per_trade_pct = Decimal("10.0")
+                config.risk.risk_per_signal_pct = Decimal("1.8")
+                config.risk.max_active_signals = 4
                 config.risk.breakeven_after_tp1_default = True
-                config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FIXED_35_35_30
-                config.execution.tp1_target_weight_pct = Decimal("35.0")
+                config.risk.fee_buffer_pct = Decimal("0.15")
+                config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FRONT_LOADED_50_30_20
+                config.execution.tp1_target_weight_pct = Decimal("50.0")
+                config.execution.breakeven_offset_pct = Decimal("0.15")
+                config.execution.min_rr_tp1 = Decimal("1.50")
                 config.execution.breakeven_trigger_tp_index = 1
             else:
                 config.risk.max_leverage = 20
                 config.risk.default_leverage = 15
-                config.risk.max_total_open_risk_pct = Decimal("20.0")
+                config.risk.max_total_open_risk_pct = Decimal("5.0")
                 config.risk.max_margin_per_trade_pct = Decimal("5.0")
-                config.risk.risk_per_signal_pct = Decimal("1.5")
+                config.risk.risk_per_signal_pct = Decimal("1.2")
                 config.risk.max_active_signals = 3
                 config.risk.breakeven_after_tp1_default = True
-                config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FIXED_35_35_30
-                config.execution.tp1_target_weight_pct = Decimal("35.0")
+                config.risk.fee_buffer_pct = Decimal("0.15")
+                config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FRONT_LOADED_50_30_20
+                config.execution.tp1_target_weight_pct = Decimal("50.0")
+                config.execution.breakeven_offset_pct = Decimal("0.15")
+                config.execution.min_rr_tp1 = Decimal("1.50")
                 config.execution.breakeven_trigger_tp_index = 1
 
         if body.max_total_open_risk_pct is not None:
@@ -1667,7 +1686,10 @@ def create_api_router(
                 "breakeven_after_tp1": bool(config.risk.breakeven_after_tp1_default),
                 "sl_buffer_pct": float(config.risk.sl_buffer_pct),
                 "max_active_signals": int(config.risk.max_active_signals),
-                "max_total_open_risk_pct": float(getattr(config.risk, "max_total_open_risk_pct", Decimal("150.0"))),
+                "max_total_open_risk_pct": float(getattr(config.risk, "max_total_open_risk_pct", Decimal("6.0"))),
+                "fee_buffer_pct": float(getattr(config.risk, "fee_buffer_pct", Decimal("0.15"))),
+                "breakeven_offset_pct": float(getattr(config.execution, "breakeven_offset_pct", Decimal("0.15"))),
+                "min_rr_tp1": float(getattr(config.execution, "min_rr_tp1", Decimal("1.50"))),
                 "daily_profit_target_enabled": bool(getattr(config.risk, "daily_profit_target_enabled", True)),
                 "daily_profit_target_usdt": float(getattr(config.risk, "daily_profit_target_usdt", Decimal("8.0"))),
                 "basket_trailing_enabled": bool(getattr(config.risk, "basket_trailing_enabled", True)),
@@ -1683,28 +1705,35 @@ def create_api_router(
     async def toggle_ferrari_mode(body: ToggleFerrariModel):
         config.ferrari_mode_enabled = bool(body.ferrari_mode_enabled)
         if config.ferrari_mode_enabled:
-            config.risk.max_leverage = 40
-            config.risk.default_leverage = 35
-            config.risk.max_total_open_risk_pct = Decimal("150.0")
-            config.risk.max_margin_per_trade_pct = Decimal("15.0")
-            config.risk.risk_per_signal_pct = Decimal("5.0")
-            config.risk.max_active_signals = 20
+            config.risk.max_leverage = 30
+            config.risk.default_leverage = 20
+            config.risk.max_total_open_risk_pct = Decimal("7.5")
+            config.risk.max_margin_per_trade_pct = Decimal("10.0")
+            config.risk.risk_per_signal_pct = Decimal("1.8")
+            config.risk.max_active_signals = 4
             config.risk.breakeven_after_tp1_default = True
-            config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FIXED_35_35_30
-            config.execution.tp1_target_weight_pct = Decimal("35.0")
+            config.risk.fee_buffer_pct = Decimal("0.15")
+            config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FRONT_LOADED_50_30_20
+            config.execution.tp1_target_weight_pct = Decimal("50.0")
+            config.execution.breakeven_offset_pct = Decimal("0.15")
+            config.execution.min_rr_tp1 = Decimal("1.50")
             config.execution.breakeven_trigger_tp_index = 1
-            msg = "Đã BẬT FERRARI MODE (Xác nhận chấp nhận rủi ro lớn để săn lợi nhuận lớn: Đòn bẩy 35x-40x, Khối lượng 5.0%, Bỏ van chờ 15 phút, Khớp mọi kèo đạt chuẩn)!"
+            msg = "Đã BẬT FERRARI QUANTUM MODE: Tốc độ tối đa, đòn bẩy 20x-30x, Risk 1.8%, Max 4 lệnh, TP1 50% @ 1.6R, Dời SL Entry + 0.15% bù trọn phí sàn Binance!"
         else:
             config.risk.max_leverage = 20
             config.risk.default_leverage = 15
-            config.risk.max_total_open_risk_pct = Decimal("20.0")
+            config.risk.max_total_open_risk_pct = Decimal("5.0")
             config.risk.max_margin_per_trade_pct = Decimal("5.0")
-            config.risk.risk_per_signal_pct = Decimal("1.5")
+            config.risk.risk_per_signal_pct = Decimal("1.2")
             config.risk.max_active_signals = 3
-            config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FIXED_35_35_30
-            config.execution.tp1_target_weight_pct = Decimal("35.0")
+            config.risk.breakeven_after_tp1_default = True
+            config.risk.fee_buffer_pct = Decimal("0.15")
+            config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FRONT_LOADED_50_30_20
+            config.execution.tp1_target_weight_pct = Decimal("50.0")
+            config.execution.breakeven_offset_pct = Decimal("0.15")
+            config.execution.min_rr_tp1 = Decimal("1.50")
             config.execution.breakeven_trigger_tp_index = 1
-            msg = "Đã TẮT Ferrari Mode ➔ TỰ ĐỘNG KÍCH HOẠT CHẾ ĐỘ AN TOÀN (Đòn bẩy 15x-20x, Giãn cách 15p, Rủi ro 1.5%, Bảo toàn vốn Zero-Liquidation)!"
+            msg = "Đã kích hoạt CHẾ ĐỘ AN TOÀN CHUẨN QUANT: Risk 1.2%, Đòn bẩy 15x-20x, Max 3 lệnh, TP1 50% @ 1.6R, Dời SL Entry + 0.15% bảo toàn vốn tuyệt đối!"
 
         save_config(config)
         await event_bus.publish("backend_status_changed", {"ferrari_mode_enabled": config.ferrari_mode_enabled})

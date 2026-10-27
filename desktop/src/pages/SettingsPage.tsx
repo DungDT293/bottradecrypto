@@ -10,17 +10,17 @@ const DEFAULT_SETTINGS: AppSettings = {
   mode: "READ_ONLY",
   live_trading_enabled: false,
   ferrari_mode_enabled: false,
-  max_total_open_risk_pct: 15.0,
-  risk_per_signal_pct: 2.5,
+  max_total_open_risk_pct: 6.0,
+  risk_per_signal_pct: 1.5,
   max_daily_loss_pct: 10.0,
   max_leverage: 25,
   margin_mode: "CROSSED",
   entry_range_policy: "SPLIT_2_LIMITS",
-  multi_tp_default_weight_mode: "FIXED_35_35_30",
-  tp1_target_weight_pct: 35,
+  multi_tp_default_weight_mode: "FRONT_LOADED_50_30_20",
+  tp1_target_weight_pct: 50,
   breakeven_after_tp1: true,
   sl_buffer_pct: 0.3,
-  max_active_signals: 20,
+  max_active_signals: 3,
   daily_profit_target_enabled: true,
   daily_profit_target_usdt: 8.0,
   basket_trailing_enabled: true,
@@ -314,16 +314,22 @@ export const SettingsPage: React.FC = () => {
 
           <div style={{ marginTop: "16px" }}>
             <div className="form-group">
-              <label className="form-label">% Rủi ro tối đa mỗi tín hiệu (Risk per signal %)</label>
+              <label className="form-label" style={{ display: "flex", justifyContent: "space-between" }}>
+                <span>% Rủi ro tối đa mỗi tín hiệu (Risk per signal %)</span>
+                <span style={{ color: "#38bdf8", fontWeight: 700 }}>{settings.risk_per_signal_pct ?? 1.5}% Vốn (Chuẩn Quant: 1.2% - 1.8%)</span>
+              </label>
               <input
                 type="number"
                 step="0.1"
                 min="0.1"
-                max="10.0"
+                max="5.0"
                 className="form-input mono"
                 value={settings.risk_per_signal_pct}
                 onChange={(e) => setSettings({ ...settings, risk_per_signal_pct: parseFloat(e.target.value) || 0 })}
               />
+              <div style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: "2px" }}>
+                Khuyến nghị: 1.5% cho tốc độ tăng trưởng tối ưu, tối đa 1.8% cho Ferrari Mode để bảo toàn vốn trước chi phí sàn.
+              </div>
             </div>
 
             <div className="form-group">
@@ -354,18 +360,18 @@ export const SettingsPage: React.FC = () => {
             <div className="form-group">
               <label className="form-label" style={{ display: "flex", justifyContent: "space-between" }}>
                 <span>Số lệnh / vị thế tối đa cùng lúc (Max Active Signals)</span>
-                <span style={{ color: "#10b981", fontWeight: 700 }}>{settings.max_active_signals ?? 20} lệnh</span>
+                <span style={{ color: "#10b981", fontWeight: 700 }}>{settings.max_active_signals ?? 3} lệnh</span>
               </label>
               <input
                 type="number"
                 min="1"
-                max="30"
+                max="10"
                 className="form-input mono"
-                value={settings.max_active_signals ?? 20}
-                onChange={(e) => setSettings({ ...settings, max_active_signals: parseInt(e.target.value) || 20 })}
+                value={settings.max_active_signals ?? 3}
+                onChange={(e) => setSettings({ ...settings, max_active_signals: parseInt(e.target.value) || 3 })}
               />
               <div style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: "2px" }}>
-                Cho phép bot mở tối đa tới 20 vị thế đồng thời khi thị trường có nhiều kèo tiềm năng.
+                Giới hạn 3 vị thế đồng thời để tập trung biên lợi nhuận, tránh pha loãng vốn và triệt tiêu phí sàn lặp lại.
               </div>
             </div>
 
@@ -373,22 +379,20 @@ export const SettingsPage: React.FC = () => {
               <label className="form-label" style={{ display: "flex", justifyContent: "space-between" }}>
                 <span>Trần tổng rủi ro mở cùng lúc (Max Open Risk %)</span>
                 <span style={{ color: settings.ferrari_mode_enabled ? "#ef4444" : "#10b981", fontWeight: 700 }}>
-                  {settings.max_total_open_risk_pct ?? 15}%
+                  {settings.max_total_open_risk_pct ?? 6.0}%
                 </span>
               </label>
               <input
                 type="number"
-                step="5.0"
-                min="5.0"
-                max="200.0"
+                step="0.5"
+                min="1.0"
+                max="50.0"
                 className="form-input mono"
-                value={settings.max_total_open_risk_pct ?? 15}
-                onChange={(e) => setSettings({ ...settings, max_total_open_risk_pct: parseFloat(e.target.value) || 15 })}
+                value={settings.max_total_open_risk_pct ?? 6.0}
+                onChange={(e) => setSettings({ ...settings, max_total_open_risk_pct: parseFloat(e.target.value) || 6.0 })}
               />
               <div style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: "2px" }}>
-                {settings.ferrari_mode_enabled
-                  ? "🏎️ FERRARI MODE: Đã mở trần 150% để vào mọi kèo Telegram liên tục mà không bao giờ bị nghẽn lệnh."
-                  : "Mức trần mở lệnh đồng thời. Đặt >= 100% để tắt hoàn toàn cơ chế chặn lệnh mở."}
+                Mức trần bảo vệ danh mục (Khuyến nghị 6.0% cho 3-4 lệnh đang mở đồng thời).
               </div>
             </div>
 
@@ -466,12 +470,12 @@ export const SettingsPage: React.FC = () => {
                 value={settings.multi_tp_default_weight_mode}
                 onChange={(e) => {
                   const val = e.target.value as AppSettings["multi_tp_default_weight_mode"];
-                  if (val === "FIXED_20_40_40") {
-                    setSettings({ ...settings, multi_tp_default_weight_mode: val, tp1_target_weight_pct: 20 });
+                  if (val === "FRONT_LOADED_50_30_20") {
+                    setSettings({ ...settings, multi_tp_default_weight_mode: val, tp1_target_weight_pct: 50 });
                   } else if (val === "FIXED_35_35_30") {
                     setSettings({ ...settings, multi_tp_default_weight_mode: val, tp1_target_weight_pct: 35 });
-                  } else if (val === "FRONT_LOADED_50_30_20") {
-                    setSettings({ ...settings, multi_tp_default_weight_mode: val, tp1_target_weight_pct: 50 });
+                  } else if (val === "FIXED_20_40_40") {
+                    setSettings({ ...settings, multi_tp_default_weight_mode: val, tp1_target_weight_pct: 20 });
                   } else if (val === "EQUAL_SPLIT") {
                     setSettings({ ...settings, multi_tp_default_weight_mode: val, tp1_target_weight_pct: 33.3 });
                   } else {
@@ -479,11 +483,11 @@ export const SettingsPage: React.FC = () => {
                   }
                 }}
               >
-                <option value="FIXED_20_40_40">CHUẨN TỐI ƯU LỢI NHUẬN: TP1 20% - TP2 40% - TP3 40% (Mới - Khuyến nghị)</option>
-                <option value="FIXED_35_35_30">BẢO VỆ VỐN CAO: TP1 35% - TP2 35% - TP3 30%</option>
+                <option value="FRONT_LOADED_50_30_20">CHUẨN LƯỢNG TỬ v2.9: TP1 50% - TP2 30% - TP3 20% (Khuyến Nghị - Triệt Tiêu Phí Sàn)</option>
+                <option value="FIXED_35_35_30">BẢO VỆ VỐN TRUYỀN THỐNG: TP1 35% - TP2 35% - TP3 30%</option>
+                <option value="FIXED_20_40_40">SĂN TREND DÀI: TP1 20% - TP2 40% - TP3 40%</option>
                 <option value="CUSTOM_TP1_RATIO">CUSTOM_TP1 (Tùy chỉnh TP1 - Tự động tính TP2 & TP3 thông minh)</option>
                 <option value="EQUAL_SPLIT">EQUAL_SPLIT (Chia đều khối lượng cho tất cả các TP)</option>
-                <option value="FRONT_LOADED_50_30_20">FRONT_LOADED_50_30_20 (Cố định: TP1 50%, TP2 30%, TP3 20%)</option>
               </select>
             </div>
           </div>
@@ -579,11 +583,11 @@ export const SettingsPage: React.FC = () => {
               <div>
                 <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                   <ShieldCheck size={18} style={{ color: "#10b981" }} />
-                  <span style={{ fontWeight: 600, color: "#fff" }}>Tự Động Dời Stop Loss Về Entry Sau Khi Cắn TP1 (Kèo Bất Tử)</span>
+                  <span style={{ fontWeight: 600, color: "#fff" }}>Tự Động Dời Stop Loss Về Entry + 0.15% Sau Khi Cắn TP1 (Bù Trọn Phí Sàn Binance)</span>
                 </div>
                 <div style={{ fontSize: "12px", color: "var(--text-secondary)", marginTop: "4px" }}>
-                  Khi nến chạm TP1 và chốt {tp1}% khối lượng, Bot lập tức dời Stop Loss về mức giá hòa vốn Entry (kèm 0.1% bù phí sàn Binance). 
-                  Kể từ giây phút này, vị thế trở thành "kèo không thể thua" – bảo toàn trọn vẹn tiền lãi đã đút túi.
+                  Khi nến chạm TP1 và chốt {tp1}% khối lượng, Bot lập tức dời Stop Loss về mức <strong>Entry + 0.15% (Net Profit Floor)</strong>. 
+                  Mức đệm +0.15% này bù đắp trọn vẹn 0.10% phí hoa hồng Taker 2 chiều + trượt giá của sàn Binance. Nhờ đó, nếu giá quay đầu cắn SL thì phần khối lượng còn lại vẫn đóng ở trạng thái có lãi nhẹ hoặc tuyệt đối không bị âm tiền phí, bảo toàn 100% lợi nhuận TP1 đã đút túi.
                 </div>
               </div>
               <input

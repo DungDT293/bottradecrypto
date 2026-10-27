@@ -33,7 +33,7 @@ def build_validated_signal_from_row(row: Dict[str, Any], config: AppConfig) -> V
     if not entries:
         entries = [(Decimal("0"), Decimal("1.0"))]
 
-    tp1_pct = float(getattr(config.execution, "tp1_target_weight_pct", Decimal("35.0")))
+    tp1_pct = float(getattr(config.execution, "tp1_target_weight_pct", Decimal("50.0")))
     tp_weights = calculate_tp_weights(len(tps_raw), tp1_pct)
     take_profits = []
     for i, p_str in enumerate(tps_raw):

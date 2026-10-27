@@ -4,15 +4,16 @@ from pydantic import BaseModel, field_validator
 from core.enums import EntryRangePolicy, MarginMode, MultiEntryWeightMode, MultiTPWeightMode
 
 
-def calculate_tp_weights(tp_count: int, tp1_pct: Any = Decimal("35.0")) -> List[Decimal]:
+def calculate_tp_weights(tp_count: int, tp1_pct: Any = Decimal("50.0")) -> List[Decimal]:
     """
     Calculates weights for multi-TP signals based on configurable TP1 ratio.
     - If 1 TP: [Decimal("1.0")]
     - If 2 TPs: [tp1_w, 1.0 - tp1_w]
     - If 3 TPs:
-        - If tp1_w == 0.200: [0.200, 0.400, 0.400] (Chuẩn tối ưu lợi nhuận & khóa lãi nấc)
-        - If tp1_w == 0.350: [0.350, 0.350, 0.300] (Chuẩn bảo vệ vốn cao)
-        - Otherwise remainder is split 50/50 between TP2 and TP3
+        - If tp1_w == 0.500: [0.500, 0.300, 0.200] (Chuẩn Lượng Tử v2.9: 50% TP1 @ 1.6R bù phí sàn + Runner khóa lãi)
+        - If tp1_w == 0.200: [0.200, 0.400, 0.400] (Chuẩn săn trend dài)
+        - If tp1_w == 0.350: [0.350, 0.350, 0.300] (Chuẩn bảo vệ vốn truyền thống)
+        - Otherwise remainder is split 60/40 between TP2 and TP3
     - If >= 4 TPs: Remainder is distributed with geometric decay.
     Guarantees sum(weights) == Decimal("1.0").
     """
@@ -31,11 +32,13 @@ def calculate_tp_weights(tp_count: int, tp1_pct: Any = Decimal("35.0")) -> List[
         return [tp1_w, remainder]
 
     if tp_count == 3:
+        if tp1_w == Decimal("0.500"):
+            return [Decimal("0.500"), Decimal("0.300"), Decimal("0.200")]
         if tp1_w == Decimal("0.200"):
             return [Decimal("0.200"), Decimal("0.400"), Decimal("0.400")]
         if tp1_w == Decimal("0.350"):
             return [Decimal("0.350"), Decimal("0.350"), Decimal("0.300")]
-        tp2_w = (remainder * Decimal("0.65")).quantize(Decimal("0.001"))
+        tp2_w = (remainder * Decimal("0.60")).quantize(Decimal("0.001"))
         tp3_w = remainder - tp2_w
         return [tp1_w, tp2_w, tp3_w]
 
@@ -89,13 +92,13 @@ class RiskPolicy(BaseModel):
 class ExecutionPolicyConfig(BaseModel):
     multi_entry_default_weight_mode: MultiEntryWeightMode = MultiEntryWeightMode.EQUAL_QUANTITY
     entry_range_policy: EntryRangePolicy = EntryRangePolicy.SPLIT_2_LIMITS
-    multi_tp_default_weight_mode: MultiTPWeightMode = MultiTPWeightMode.FIXED_20_40_40
-    tp1_target_weight_pct: Decimal = Decimal("20.0")
+    multi_tp_default_weight_mode: MultiTPWeightMode = MultiTPWeightMode.FRONT_LOADED_50_30_20
+    tp1_target_weight_pct: Decimal = Decimal("50.0")
     breakeven_trigger_tp_index: int = 1
-    breakeven_offset_pct: Decimal = Decimal("0.05")
+    breakeven_offset_pct: Decimal = Decimal("0.15")
     min_sl_distance_pct: Decimal = Decimal("0.2")
     max_sl_distance_pct: Decimal = Decimal("15.0")
-    min_rr_tp1: Decimal = Decimal("0.20")
+    min_rr_tp1: Decimal = Decimal("1.50")
     sl_failure_emergency_close_timeout_seconds: int = 5
     allow_below_pattern_as_valid: bool = False
 
