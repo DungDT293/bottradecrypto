@@ -610,9 +610,9 @@ If no trade meets >= 80% confidence and R:R >= 2.0, set "has_setup": false and e
 
                 if key_failed:
                     continue
-                # If we tried all models on this key and none succeeded, rotate key
+                # If we tried all models on this key and none succeeded, rotate to next key
                 self.key_rotator.mark_rate_limited(active_key, cooldown_seconds=60.0, error_msg="All models exhausted quota on this key")
-                break
+                continue
         except Exception as e:
             logger.warning(f"Gemini analysis error for {snapshot['symbol']}: {e}")
 
