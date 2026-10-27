@@ -162,8 +162,8 @@ async def test_dynamic_profit_lock_activates_on_large_gain(recon_setup):
 
 
 @pytest.mark.asyncio
-async def test_dynamic_breakeven_activates_at_0_8pct_gain(recon_setup):
-    """Verifies that an early +0.85% gain immediately activates Breakeven SL without waiting for 1.5%."""
+async def test_dynamic_breakeven_activates_at_1_6pct_gain(recon_setup):
+    """Verifies that reaching >= +1.6% gain triggers Dynamic Breakeven with 0.15% fee buffer."""
     recon, client, db = recon_setup
     sig_repo = SignalRepository(db)
     ord_repo = OrderRepository(db)
@@ -199,12 +199,12 @@ async def test_dynamic_breakeven_activates_at_0_8pct_gain(recon_setup):
     )
     ord_repo.save_order(sl_ord)
 
-    # Position: Short at 6.8470, mark price at 6.7785 (+1.0% gain in favor)
+    # Position: Short at 6.8470, mark price at 6.7200 (+1.85% gain in favor >= 1.6% noise band)
     client.positions["UNIUSDT"] = {
         "symbol": "UNIUSDT",
         "positionAmt": "-33.0",
         "entryPrice": "6.8470",
-        "markPrice": "6.7785",
+        "markPrice": "6.7200",
         "leverage": 20,
     }
     await client.create_algo_order(
@@ -219,8 +219,8 @@ async def test_dynamic_breakeven_activates_at_0_8pct_gain(recon_setup):
     open_algos = await client.get_open_algo_orders("UNIUSDT")
     assert len(open_algos) == 1
     new_sl_price = Decimal(str(open_algos[0]["triggerPrice"]))
-    # Short BE should be below entry: 6.8470 * (1 - 0.001) ~ 6.8401
-    assert new_sl_price <= Decimal("6.8450")
+    # Short BE should be below entry with 0.15% fee floor: 6.8470 * (1 - 0.0015) ~ 6.8367
+    assert new_sl_price <= Decimal("6.8400")
 
 
 @pytest.mark.asyncio

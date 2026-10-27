@@ -417,10 +417,10 @@ class OrderManager:
                 if pos and float(pos.get("markPrice", 0)) > 0:
                     current_mark = Decimal(str(pos.get("markPrice")))
                     if signal.side == PositionSide.LONG and be_price >= current_mark * Decimal("0.996"):
-                        print(f"[HOAN DOI SL BREAKEVEN] Gia thi truong ({current_mark}) qua sat/duoi gia BE ({be_price}). Khong the doi SL sat thi truong de tranh loi -2021 va tranh bi quet som. Giu nguyen SL cu.")
+                        logger.warning(f"[HOAN DOI SL BREAKEVEN] Gia thi truong ({current_mark}) qua sat/duoi gia BE ({be_price}). Khong the doi SL sat thi truong de tranh loi -2021 va tranh bi quet som. Giu nguyen SL cu.")
                         return None
                     elif signal.side == PositionSide.SHORT and be_price <= current_mark * Decimal("1.004"):
-                        print(f"[HOAN DOI SL BREAKEVEN] Gia thi truong ({current_mark}) qua sat/tren gia BE ({be_price}). Khong the doi SL sat thi truong de tranh loi -2021 va tranh bi quet som. Giu nguyen SL cu.")
+                        logger.warning(f"[HOAN DOI SL BREAKEVEN] Gia thi truong ({current_mark}) qua sat/tren gia BE ({be_price}). Khong the doi SL sat thi truong de tranh loi -2021 va tranh bi quet som. Giu nguyen SL cu.")
                         return None
             except Exception:
                 pass
@@ -498,10 +498,10 @@ class OrderManager:
                     current_mark = Decimal(str(pos.get("markPrice")))
                     # Guard against Binance -2021: Never place SL on wrong side of market price!
                     if signal.side == PositionSide.LONG and trail_price >= current_mark * Decimal("0.999"):
-                        print(f"[HOAN DOI TRAILING SL] Gia thi truong ({current_mark}) qua sat/duoi gia Trailing ({trail_price}). Giu nguyen SL cu.")
+                        logger.warning(f"[HOAN DOI TRAILING SL] Gia thi truong ({current_mark}) qua sat/duoi gia Trailing ({trail_price}). Giu nguyen SL cu.")
                         return None
                     elif signal.side == PositionSide.SHORT and trail_price <= current_mark * Decimal("1.001"):
-                        print(f"[HOAN DOI TRAILING SL] Gia thi truong ({current_mark}) qua sat/tren gia Trailing ({trail_price}). Giu nguyen SL cu.")
+                        logger.warning(f"[HOAN DOI TRAILING SL] Gia thi truong ({current_mark}) qua sat/tren gia Trailing ({trail_price}). Giu nguyen SL cu.")
                         return None
             except Exception:
                 pass

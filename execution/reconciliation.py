@@ -1085,13 +1085,13 @@ class ReconciliationEngine:
             # 1. Kiểm tra biến động kỹ thuật 1H
             klines = await self.client._request(
                 "GET", "/fapi/v1/klines",
-                params={"symbol": symbol, "interval": "1h", "limit": 55},
+                params={"symbol": symbol, "interval": "1h", "limit": 100},
                 signed=False,
             )
             if klines and len(klines) >= 50:
                 closes = [float(k[4]) for k in klines]
                 
-                # Tính EMA50
+                # Tính EMA50 (với 100 nến cho độ hội tụ chuẩn xác)
                 k50 = 2.0 / (50 + 1)
                 ema50 = sum(closes[:50]) / 50.0
                 for c in closes[50:]:
