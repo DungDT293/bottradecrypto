@@ -96,6 +96,7 @@ class ReconciliationEngine:
         self._basket_peak_unrealized: Decimal = Decimal("0.0")
         self._daily_target_locked_date: Optional[str] = None
         self._daily_target_locked_today: bool = False
+        self._daily_target_locked_ts: float = 0.0
         self.basket_guard_state: Dict[str, Any] = {
             "basket_unrealized_pnl": 0.0,
             "basket_peak_unrealized": 0.0,
@@ -122,6 +123,31 @@ class ReconciliationEngine:
                     self.on_slot_freed_callback()
             except Exception as ex_cb:
                 logger.warning(f"[RECONCILIATION] Callback on_slot_freed loi: {ex_cb}")
+
+    def is_daily_profit_target_cooldown_active(self) -> Tuple[bool, float, str]:
+        """
+        Returns (is_active, remaining_seconds, reason).
+        Checks if the daily profit target has been locked and cooldown period is active.
+        """
+        if not getattr(self, "_daily_target_locked_today", False):
+            return False, 0.0, ""
+
+        cooldown_hours = float(getattr(getattr(self.config, "risk", None), "daily_profit_cooldown_hours", 4.0)) if self.config else 4.0
+        locked_ts = getattr(self, "_daily_target_locked_ts", 0.0)
+        now_ts = time.time()
+        elapsed_seconds = now_ts - locked_ts if locked_ts > 0 else 0.0
+        cooldown_seconds = cooldown_hours * 3600.0
+
+        if elapsed_seconds < cooldown_seconds:
+            remaining = cooldown_seconds - elapsed_seconds
+            hours_rem = remaining / 3600.0
+            total_pnl = self.basket_guard_state.get("today_total_pnl", 0.0)
+            return True, remaining, (
+                f"Chỉ tiêu lãi ngày đã hoàn thành (+{total_pnl:.2f}$). "
+                f"Hệ thống đang nghỉ ngơi {cooldown_hours:.1f}h để bảo vệ két sắt (còn lại {hours_rem:.1f}h)."
+            )
+
+        return False, 0.0, ""
 
     @staticmethod
     def _exchange_order_matches(local_order: Any, exchange_order: Dict[str, Any]) -> bool:
@@ -1355,6 +1381,7 @@ class ReconciliationEngine:
         if self._daily_target_locked_date != today_str:
             self._daily_target_locked_date = today_str
             self._daily_target_locked_today = False
+            self._daily_target_locked_ts = 0.0
 
         # Đồng bộ nhanh thu nhập thực tế từ Binance mỗi 60 giây để đảm bảo chỉ tiêu ngày chuẩn xác
         now_ts = time.time()
@@ -1484,6 +1511,7 @@ class ReconciliationEngine:
             self._basket_peak_unrealized = Decimal("0.0")
             if trigger_type == "DAILY_TARGET_LOCK":
                 self._daily_target_locked_today = True
+                self._daily_target_locked_ts = time.time()
 
             self.basket_guard_state["daily_target_locked"] = getattr(self, "_daily_target_locked_today", False)
             self.basket_guard_state["positions_count"] = max(0, len(open_bot_positions) - len(closed_symbols))
@@ -1510,4 +1538,6 @@ class ReconciliationEngine:
             except Exception as ex_alert:
                 logger.error(f"[PORTFOLIO_GUARD] Lỗi phát alert: {ex_alert}")
 
-            await self._notify_slot_freed()
+            # Không phát thông báo giải phóng slot nếu vừa chốt do đạt chỉ tiêu ngày để tránh mở lệnh mới ngay lập tức
+            if trigger_type != "DAILY_TARGET_LOCK":
+                await self._notify_slot_freed()

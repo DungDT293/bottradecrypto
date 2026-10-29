@@ -106,6 +106,7 @@ def create_api_router(
         db=db,
         entry_enabled_provider=trading_svc.is_entry_enabled,
         engine_status_provider=trading_svc.get_engine_status,
+        reconciler_provider=lambda: trading_svc._reconciler,
     )
     trading_svc._ai_trader = ai_trader
 
@@ -252,7 +253,7 @@ def create_api_router(
         # Clean health check: NEVER exposes session token
         return {
             "status": "HEALTHY",
-            "version": "2.9.0",
+            "version": "2.9.1",
             "mode": config.mode.value,
             "live_trading_enabled": config.live_trading_enabled,
             "engine_status": trading_svc.get_engine_status().value,

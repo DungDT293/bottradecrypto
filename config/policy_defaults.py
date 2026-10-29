@@ -73,6 +73,7 @@ class RiskPolicy(BaseModel):
     sl_buffer_pct: Decimal = Decimal("0.3")
     daily_profit_target_enabled: bool = True
     daily_profit_target_usdt: Decimal = Decimal("8.0")
+    daily_profit_cooldown_hours: float = 4.0
     basket_trailing_enabled: bool = True
     basket_trailing_trigger_usdt: Decimal = Decimal("8.0")
     basket_trailing_pullback_pct: Decimal = Decimal("25.0")

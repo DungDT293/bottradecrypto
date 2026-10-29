@@ -96,6 +96,7 @@ class GeminiAutonomousTrader:
         db: Any = None,
         entry_enabled_provider: Any = None,
         engine_status_provider: Any = None,
+        reconciler_provider: Any = None,
     ):
         self.config = config
         self.client = binance_client
@@ -105,6 +106,7 @@ class GeminiAutonomousTrader:
         self.db = db
         self._entry_enabled_provider = entry_enabled_provider
         self._engine_status_provider = engine_status_provider
+        self._reconciler_provider = reconciler_provider
 
         # State
         ai_cfg = getattr(config, "ai", None)
@@ -272,6 +274,38 @@ class GeminiAutonomousTrader:
                 # If trading is enabled in LIVE mode, do not block AI execution on status naming desync
                 if not (self.config.live_trading_enabled or getattr(self.config.mode, "value", "") == "LIVE"):
                     return f"AI execution requires active protected engine lifecycle (got {status_value})"
+
+        # Daily Profit Target Cooldown: Prevent overtrading once daily profit target is locked
+        if callable(getattr(self, "_reconciler_provider", None)):
+            rec = self._reconciler_provider()
+            if rec and hasattr(rec, "is_daily_profit_target_cooldown_active"):
+                is_active, rem_s, cd_reason = rec.is_daily_profit_target_cooldown_active()
+                if is_active:
+                    return f"DAILY_PROFIT_TARGET_COOLDOWN: {cd_reason}"
+
+        # Persistent database fallback check for daily target alert
+        if self.db and hasattr(self.db, "get_connection"):
+            try:
+                from datetime import timedelta
+                vn_today_str = datetime.now(timezone(timedelta(hours=7))).strftime("%Y-%m-%d")
+                with self.db.get_connection() as conn:
+                    row = conn.execute(
+                        "SELECT timestamp, message FROM app_alerts WHERE title = '🎯 CHỈ TIÊU LÃI NGÀY HOÀN THÀNH' AND timestamp >= ? ORDER BY id DESC LIMIT 1",
+                        (vn_today_str,),
+                    ).fetchone()
+                    if row:
+                        alert_ts_str = row["timestamp"]
+                        dt_alert = datetime.fromisoformat(alert_ts_str.replace("Z", "+00:00"))
+                        now_utc = datetime.now(timezone.utc)
+                        elapsed = (now_utc - dt_alert).total_seconds()
+                        cooldown_hours = float(getattr(getattr(self.config, "risk", None), "daily_profit_cooldown_hours", 4.0))
+                        cooldown_s = cooldown_hours * 3600.0
+                        if 0 <= elapsed < cooldown_s:
+                            hours_rem = (cooldown_s - elapsed) / 3600.0
+                            return f"DAILY_PROFIT_TARGET_COOLDOWN: Chỉ tiêu lãi ngày đã hoàn thành. Hệ thống tạm nghỉ {hours_rem:.1f}h để bảo vệ két sắt."
+            except Exception as e_cd:
+                logger.debug(f"Daily profit target alert check: {e_cd}")
+
         return None
 
     def _setup_is_current(self, setup: Dict[str, Any]) -> bool:
@@ -1094,8 +1128,10 @@ If no trade meets >= 80% confidence and R:R >= 2.0, set "has_setup": false and e
             return {"status": "ERROR", "reason": "Khoang cach SL bang 0"}
 
         is_ferrari = getattr(self.config, "ferrari_mode_enabled", False)
-        max_lev = 35 if is_ferrari else 20
-        target_lev = 30 if is_ferrari else 15
+        # Cap strictly at 25x max (Default 20x, ceiling 25x as per crypto-trade-executor skill)
+        configured_max = int(getattr(getattr(self.config, "risk", None), "max_leverage", 25))
+        max_lev = min(25, max(15, configured_max if is_ferrari else 20))
+        target_lev = 20 if is_ferrari else 15
 
         # Macro Bearish Panic Clamp for Altcoin Longs: Clamp leverage to 15x-18x
         try:
