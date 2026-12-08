@@ -15,6 +15,7 @@ Hệ thống Trợ Lý AI Định Lượng Lượng Tử Độc Lập (Dedicated
 """
 
 import asyncio
+from collections import defaultdict
 import datetime
 from decimal import Decimal
 import json
@@ -39,11 +40,10 @@ logger = logging.getLogger("dedicated_bot")
 TOP_35_COINS = [
     "BTC", "ETH", "SOL", "BNB", "XRP",
     "DOGE", "ADA", "AVAX", "LINK", "SUI",
-    "NEAR", "PEPE", "APT", "FET", "TAO",
-    "RENDER", "WIF", "SHIB", "ARB", "OP",
-    "TIA", "INJ", "SEI", "DOT", "ATOM",
-    "LTC", "BCH", "UNI", "AAVE", "FIL",
-    "KAS", "FTM", "ORDI", "BONK", "FLOKI"
+    "NEAR", "APT", "FET", "ARB", "OP",
+    "INJ", "DOT", "ATOM", "LTC", "BCH",
+    "UNI", "AAVE", "FIL", "ETC", "TRX",
+    "XMR", "ZEC", "PEPE", "TAO", "RENDER",
 ]
 
 # =============================================================================
@@ -109,21 +109,21 @@ SL_TEMPLATES = [
         "🛡️ <b>[JARVIS PROTOCOL: VỊ THẾ {symbol} CHẠM CẮT LỖ AN TOÀN]</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         "<i>Thưa Ngài Leon, đừng bận tâm. Một vết xước nhỏ trên bộ giáp không thể ngăn cản chiến thắng sau cùng của chúng ta!</i>\n\n"
-        "📉 <b>Thông số:</b> Lệnh {symbol} đã đóng tại mốc SL <code>{sl_price}</code> (Tổn thất: <code>-{loss_usdt} USDT</code>, chỉ ~1.5% NAV).\n"
+        "📉 <b>Thông số:</b> Lệnh {symbol} đã đóng tại mốc SL <code>{sl_price}</code> (Tổn thất: <code>-{loss_usdt} USDT</code>, trong ngưỡng quản trị 2.0%–2.5% NAV).\n"
         "🔍 <b>PHÂN TÍCH NGUYÊN NHÂN TỪ HỘI ĐỒNG AI:</b>\n"
         "• <i>{root_cause}</i>\n\n"
-        "🛡️ <b>KỶ LUẬT THÉP ZERO-LIQUIDATION:</b>\n"
-        "• Lệnh SL đã hoàn thành xuất sắc nhiệm vụ tối thượng: <b>Bảo vệ 98.5% tài khoản nguyên vẹn</b>, triệt tiêu hoàn toàn rủi ro cháy tài khoản!\n"
-        "• Với tỷ lệ Risk:Reward 2:1 của hệ thống, chỉ cần 1 lệnh thắng tiếp theo sẽ bù đắp gấp đôi khoản dừng lỗ này.\n"
+        "🛡️ <b>KỶ LUẬT THÉP ZERO-LIQUIDATION (v2.9.8):</b>\n"
+        "• Lệnh SL đã hoàn thành xuất sắc nhiệm vụ: <b>Giữ nguyên &gt;97.5% tài khoản an toàn</b>, triệt tiêu hoàn toàn rủi ro cháy tài khoản!\n"
+        "• Hệ thống <code>SoftBE 0.45R + Time-Stop 24h</code> giúp cắt giảm mạnh chuỗi thua dài và giữ trọn R:R <code>1.6R → 4.5R</code>.\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        "🦾 <i>Jarvis và 5 Đặc Vụ AI đã tái lập radar và sẵn sàng cho các cơ hội tiếp theo!</i>"
+        "🦾 <i>Jarvis và bộ lọc lượng tử CORE_27 (2H/4H) đang rà soát tín hiệu Maker Limit GTX kế tiếp!</i>"
     ),
     (
         "⚠️ <b>[VỆ BINH RỦI RO: ĐÃ KÍCH HOẠT SHIELD PHÒNG THỦ {symbol}]</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         "Thưa Ngài Leon, thị trường vừa có biến động bất ngờ khiến {symbol} chạm ngưỡng SL <code>{sl_price}</code>.\n"
         "🔍 <b>Lý do kỹ thuật:</b> {root_cause}.\n"
-        "🛡️ <b>Bảo toàn vốn:</b> Mức dừng lỗ được kiểm soát chặt ở mức <code>-{loss_usdt} USDT</code>. Tài khoản của Ngài vẫn được bảo toàn nguyên vẹn 98.5%!\n"
+        "🛡️ <b>Bảo toàn vốn:</b> Mức dừng lỗ được kiểm soát chặt ở mức <code>-{loss_usdt} USDT</code>. Vốn gốc vẫn được bảo vệ an toàn trên &gt;97%!\n"
         "Chiến tranh trường kỳ, bảo vệ vốn là ưu tiên hàng đầu để đón nhận những con sóng lớn kế tiếp!"
     ),
     (
@@ -154,11 +154,12 @@ def get_main_reply_keyboard() -> Dict[str, Any]:
         "keyboard": [
             [{"text": "📊 Vị Thế Đang Mở"}, {"text": "🧠 AI Đánh Giá Vị Thế"}],
             [{"text": "🎯 Quét Kèo Tiềm Năng"}, {"text": "📈 Lãi Lỗ Chi Tiết Từng Coin"}],
-            [{"text": "⚡ Nhịp Đập Thị Trường"}, {"text": "📰 Điểm Tin AI (Gemini)"}],
-            [{"text": "🏛️ 35 Top Coin AI"}, {"text": "💬 Hỏi Trợ Lý Jarvis (/ask)"}],
-            [{"text": "🚀 Dự Báo Lãi Kép 300$/1000$"}, {"text": "🛡️ Kèo Bất Tử (BE)"}],
-            [{"text": "📅 Lịch Trình Tác Chiến"}, {"text": "🏥 Sức Khỏe Ký Quỹ"}],
-            [{"text": "🚨 Phân Tích Vĩ Mô BTC"}, {"text": "❓ Hướng Dẫn Jarvis"}]
+            [{"text": "📰 Điểm Tin AI (Gemini)"}, {"text": "📆 Lịch Kinh Tế Mỹ"}],
+            [{"text": "⚡ Nhịp Đập Thị Trường"}, {"text": "💬 Hỏi Trợ Lý Jarvis (/ask)"}],
+            [{"text": "🏛️ 35 Top Coin AI"}, {"text": "🚀 Dự Báo Lãi Kép 500$/5Y"}],
+            [{"text": "🛡️ Kèo Bất Tử (BE)"}, {"text": "🏥 Sức Khỏe Ký Quỹ"}],
+            [{"text": "🚨 Phân Tích Vĩ Mô BTC"}, {"text": "📅 Lịch Trình Tác Chiến"}],
+            [{"text": "📡 Kiểm Tra Kết Nối"}, {"text": "❓ Hướng Dẫn Jarvis"}]
         ],
         "resize_keyboard": True,
         "is_persistent": True
@@ -178,19 +179,19 @@ def get_main_inline_keyboard() -> Dict[str, Any]:
                 {"text": "📈 Lãi/Lỗ Từng Coin", "callback_data": "nav_pnl"}
             ],
             [
+                {"text": "📰 Đọc Báo & Điểm Tin AI", "callback_data": "nav_news"},
+                {"text": "📆 Lịch Kinh Tế Mỹ", "callback_data": "nav_calendar"}
+            ],
+            [
                 {"text": "⚡ Nhịp Đập Thị Trường", "callback_data": "nav_pulse"},
-                {"text": "📰 Điểm Tin AI (Gemini)", "callback_data": "nav_news"}
+                {"text": "🏛️ Bảng Coin CORE_27", "callback_data": "nav_debate_menu"}
             ],
             [
-                {"text": "🏛️ Bảng 35 Top Coin", "callback_data": "nav_debate_menu"},
-                {"text": "🛡️ Kèo Bất Tử (BE)", "callback_data": "nav_immortal"}
-            ],
-            [
-                {"text": "🚀 Dự Báo Lãi Kép 300$/1000$", "callback_data": "nav_forecast"},
+                {"text": "🚀 Lãi Kép Thực Tế (500$)", "callback_data": "nav_forecast"},
                 {"text": "🏥 Sức Khỏe Ký Quỹ", "callback_data": "nav_margin"}
             ],
             [
-                {"text": "📅 Lịch Trình Tác Chiến", "callback_data": "nav_schedule"},
+                {"text": "📅 Lịch Trình 24/7", "callback_data": "nav_schedule"},
                 {"text": "💬 Hỏi Jarvis (/ask)", "callback_data": "nav_ask"}
             ]
         ]
@@ -221,6 +222,7 @@ class DedicatedTelegramBot:
         bot_token: Optional[str] = None,
         config: Optional[AppConfig] = None,
         authorized_chat_ids: Optional[Set[int]] = None,
+        news_guardian: Optional[Any] = None,
     ):
         self.config = config or load_config()
         if bot_token is not None:
@@ -228,10 +230,14 @@ class DedicatedTelegramBot:
         else:
             self.token = (
                 getattr(getattr(self.config, "notifications", None), "notification_bot_token", None)
+                or os.environ.get("NOTIFICATION_BOT_TOKEN")
                 or os.environ.get("TELEGRAM_BOT_TOKEN")
             )
         self.authorized_chat_ids: Set[int] = set(authorized_chat_ids or [])
-        cfg_chat = getattr(getattr(self.config, "notifications", None), "notification_chat_id", None)
+        cfg_chat = (
+            getattr(getattr(self.config, "notifications", None), "notification_chat_id", None)
+            or os.environ.get("NOTIFICATION_CHAT_ID")
+        )
         if cfg_chat:
             try:
                 self.authorized_chat_ids.add(int(cfg_chat))
@@ -239,11 +245,155 @@ class DedicatedTelegramBot:
                 pass
 
         self._running = False
+        self._connected = False
         self._last_update_id = 0
+        self._last_poll_ok_at: float = 0.0
+        self._last_error: Optional[str] = None
+        self._messages_sent: int = 0
+        self._updates_processed: int = 0
+        self._last_news_push_at: float = 0.0
         self._session: Optional[aiohttp.ClientSession] = None
+        self._scheduler_task: Optional[asyncio.Task] = None
         self._bot_info: Dict[str, Any] = {}
         self._start_time = time.time()
+        self._news_guardian = news_guardian
+        self._seen_breaking_keys: Set[str] = set()
+        self._alerted_macro_events: Set[str] = set()
+        self._shield_alert_cooldown: Dict[str, float] = {}
         set_dedicated_bot(self)
+
+    def _get_news_guardian(self):
+        if self._news_guardian is None:
+            from services.market_sentiment_news_guardian import MarketSentimentNewsGuardian
+            self._news_guardian = MarketSentimentNewsGuardian(config=self.config)
+        return self._news_guardian
+
+    def get_connection_status(self) -> Dict[str, Any]:
+        now = time.time()
+        poll_age = round(now - self._last_poll_ok_at, 1) if self._last_poll_ok_at > 0 else None
+        return {
+            "configured": self.is_configured,
+            "running": self._running,
+            "connected": bool(self._connected and self._running),
+            "bot_username": self._bot_info.get("username"),
+            "bot_first_name": self._bot_info.get("first_name"),
+            "authorized_chat_ids": sorted(list(self.authorized_chat_ids)),
+            "notification_chat_id": getattr(getattr(self.config, "notifications", None), "notification_chat_id", None),
+            "uptime_sec": round(max(0.0, now - self._start_time), 1),
+            "last_poll_age_sec": poll_age,
+            "messages_sent": self._messages_sent,
+            "updates_processed": self._updates_processed,
+            "last_error": self._last_error,
+        }
+
+    async def register_bot_commands(self) -> bool:
+        """Đăng ký menu lệnh '/' chuẩn trực tiếp lên Telegram để gõ gợi ý mượt mà."""
+        if not self.is_configured:
+            return False
+        commands = [
+            {"command": "news", "description": "Đọc báo & điểm tin thị trường thực tế (+ /news SOL)"},
+            {"command": "calendar", "description": "Lịch kinh tế Mỹ USD (CPI, FOMC, NFP, Powell)"},
+            {"command": "positions", "description": "Xem vị thế đang mở & lệnh SL/TP"},
+            {"command": "pnl", "description": "Sao kê lãi/lỗ chi tiết từng coin"},
+            {"command": "scan", "description": "Quét radar kèo tiềm năng CORE_27"},
+            {"command": "audit", "description": "AI thẩm định sức khỏe vị thế đang giữ"},
+            {"command": "pulse", "description": "Nhịp đập thị trường & tài khoản"},
+            {"command": "macro", "description": "Phân tích vĩ mô Bitcoin & Fear/Greed"},
+            {"command": "forecast", "description": "Lộ trình lãi kép thực tế 1 năm & 5 năm"},
+            {"command": "status", "description": "Trạng thái kết nối & rủi ro hệ thống"},
+            {"command": "ping", "description": "Đo độ trễ Binance, Telegram & VPS"},
+            {"command": "ask", "description": "Hỏi đáp trực tiếp trợ lý Jarvis AI"},
+            {"command": "help", "description": "Mở bảng điều khiển nhanh 1-chạm"},
+        ]
+        try:
+            session = await self.get_session()
+            async with session.post(
+                f"https://api.telegram.org/bot{self.token}/setMyCommands",
+                json={"commands": commands},
+                timeout=8,
+            ) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    async def send_test_ping(self, chat_id: Optional[int] = None) -> Dict[str, Any]:
+        """Gửi tin nhắn kiểm tra kết nối 2 chiều giữa Tool Desktop <-> Telegram Bot <-> Báo Thị Trường."""
+        targets = [chat_id] if chat_id else sorted(list(self.authorized_chat_ids))
+        if not self.is_configured:
+            return {"success": False, "error": "Chưa cấu hình Telegram Bot Token."}
+        if not targets:
+            return {"success": False, "error": "Chưa có Chat ID. Hãy nhắn /start cho bot trên Telegram trước."}
+
+        guardian = self._get_news_guardian()
+        fng = await guardian.fetch_fear_and_greed()
+        upcoming = await guardian.get_upcoming_macro_events(hours_ahead=72)
+        fng_txt = f"{fng.value}/100 ({fng.vn_label})" if fng else "Sẵn sàng"
+        ev_txt = f"{upcoming[0].title} ({upcoming[0].to_dict()['scheduled_vn']} VN)" if upcoming else "Không có tin bão 72h"
+        now_vn = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7))).strftime("%H:%M:%S %d/%m/%Y")
+        bot_uname = self._bot_info.get("username") or "QuantumAI_trader_Bot"
+        mode_str = str(getattr(self.config.mode, "value", self.config.mode)).upper()
+
+        msg = (
+            "✅ <b>[KẾT NỐI TOOL ↔ TELEGRAM ↔ BÁO THỊ TRƯỜNG HOẠT ĐỘNG TRƠN TRU]</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"• Bot Telegram: <code>@{bot_uname}</code>\n"
+            f"• Chế độ sàn: <b>{mode_str}</b> | Chiến lược: <code>CHAMP_3SL_CLEAN</code>\n"
+            f"• Chỉ số Fear &amp; Greed: <b>{fng_txt}</b>\n"
+            f"• Tin kinh tế Mỹ kế tiếp: <code>{ev_txt}</code>\n"
+            f"• Nguồn báo trực tiếp: <b>CoinDesk, CoinTelegraph, Decrypt, TheBlock, Macro, Binance Delist/List, TG/X</b>\n"
+            f"• Thời điểm kiểm tra: <code>{now_vn} (VN)</code>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            "💡 <i>Ngài có thể bấm nút bên dưới hoặc gõ <code>/news</code>, <code>/calendar</code> bất cứ lúc nào!</i>"
+        )
+        sent = 0
+        for cid in targets:
+            if await self.send_message(cid, msg, reply_markup=get_main_inline_keyboard()):
+                sent += 1
+        return {
+            "success": sent > 0,
+            "sent_count": sent,
+            "bot_username": bot_uname,
+            "chat_ids": targets,
+            "message": f"Đã gửi tin nhắn xác thực tới {sent} cuộc trò chuyện Telegram." if sent > 0 else "Không gửi được tin nhắn tới Telegram.",
+        }
+
+    async def notify_news_shield_event(self, event_type: str, detail: str, cooldown_sec: float = 1800.0) -> int:
+        """Gửi cảnh báo Khiên Tin Tức (Black-Swan / Delist / Bão CPI-FOMC) có chống spam."""
+        key = f"{event_type}:{detail[:60]}"
+        now = time.time()
+        if now - self._shield_alert_cooldown.get(key, 0.0) < cooldown_sec:
+            return 0
+        self._shield_alert_cooldown[key] = now
+
+        safe_detail = str(detail or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        if event_type == "BLACK_SWAN_VETO":
+            header = "🚨 <b>[KHIÊN THIÊN NGA ĐEN: CHẶN LỆNH BẢO VỆ VỐN]</b>"
+            note = "Bot tự động từ chối mở vị thế mới trên đồng coin dính tin xấu/Delist/Hack để tránh sập bất ngờ."
+        elif event_type == "MACRO_EVENT_GUARD":
+            header = "⏰ <b>[KHIÊN BÃO TIN KINH TẾ MỸ ĐANG BẬT]</b>"
+            note = "Tạm hoãn mở lệnh mới quanh thời điểm công bố tin USD High-Impact; các vị thế đang mở vẫn giữ nguyên SL cứng."
+        elif event_type == "MACRO_UPCOMING_30M":
+            header = "📆 <b>[CẢNH BÁO TRƯỚC 30 PHÚT: SẮP RA TIN KINH TẾ MỸ]</b>"
+            note = "Hệ thống sẽ tự động bật Khiên Bão Tin trước 20 phút và mở lại sau 15 phút công bố để tránh râu quét 2 đầu."
+        elif event_type == "BREAKING_CRITICAL":
+            header = "🔥 <b>[TIN KHẨN THỊ TRƯỜNG THỰC TẾ - MỨC ĐỘ ĐỎ]</b>"
+            note = "Sentinel vừa phát hiện tin khẩn từ báo quốc tế / thông báo sàn Binance. Hệ thống đang theo dõi chặt rủi ro."
+        else:
+            header = "🛡️ <b>[KHIÊN TIN TỨC VĨ MÔ: TẠM NẰM IM TRÁNH BÃO]</b>"
+            note = "Phát hiện tin sốc hệ thống, bot kích hoạt chế độ nằm im bảo toàn vốn (KEEP_WITH_SL)."
+
+        text = (
+            f"{header}\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📌 <b>Chi tiết:</b> {safe_detail}\n"
+            f"🛡️ <b>Hành động của Bot:</b> <i>{note}</i>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        )
+        markup = {"inline_keyboard": [
+            [{"text": "📰 Đọc Báo Chi Tiết", "callback_data": "nav_news"}, {"text": "📆 Lịch Kinh Tế Mỹ", "callback_data": "nav_calendar"}],
+            [{"text": "📊 Xem Vị Thế", "callback_data": "nav_positions"}],
+        ]}
+        return await self.broadcast(text, reply_markup=markup)
 
     @property
     def is_configured(self) -> bool:
@@ -299,6 +449,7 @@ class DedicatedTelegramBot:
             session = await self.get_session()
             async with session.post(url, json=payload, timeout=12) as resp:
                 if resp.status == 200:
+                    self._messages_sent += 1
                     return True
                 # If HTML parsing fails, fallback to plain text
                 err_body = await resp.text()
@@ -307,8 +458,12 @@ class DedicatedTelegramBot:
                 payload["text"] = clean_text
                 payload.pop("parse_mode", None)
                 async with session.post(url, json=payload, timeout=12) as resp2:
-                    return resp2.status == 200
+                    if resp2.status == 200:
+                        self._messages_sent += 1
+                        return True
+                    return False
         except Exception as e:
+            self._last_error = str(e)[:120]
             logger.debug(f"Dedicated bot send_message error: {e}")
             return False
 
@@ -340,11 +495,11 @@ class DedicatedTelegramBot:
             return None
 
         models_to_try = [
-            "gemini-3.5-flash-lite",
-            "gemini-flash-lite-latest",
-            "gemini-3.1-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-flash-latest",
             "gemini-3.5-flash",
-            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
         ]
 
         payload: Dict[str, Any] = {
@@ -498,6 +653,62 @@ class DedicatedTelegramBot:
         markup = {"inline_keyboard": [[{"text": "🎯 Quét Radar Kèo Mới", "callback_data": "nav_scan"}]]}
         return await self.broadcast(text, reply_markup=markup)
 
+    async def notify_soft_be_hit(
+        self,
+        symbol: str,
+        entry_price: float | str,
+        be_sl_price: float | str,
+        r_multiple: float = 0.45,
+        mark_price: float | str = "-",
+        unpnl_usdt: Optional[float] = None,
+    ) -> int:
+        """Tự động phát sóng thông báo kích hoạt Soft Breakeven @ 0.45R (Kèo Bất Tử Chủ Động)."""
+        pnl_line = f" | uPnL: 🟢 <b>{unpnl_usdt:+.2f} USDT</b>" if unpnl_usdt is not None else ""
+        text = (
+            f"🛡️ <b>[SOFT BE +{r_multiple:.2f}R — KÈO BẤT TỬ CHỦ ĐỘNG]</b> 🛡️\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"💎 Cặp: <code>{symbol}</code> | Khớp ngưỡng: <b>+{r_multiple:.2f}R</b>{pnl_line}\n"
+            f"📍 Entry: <code>{entry_price}</code> ➔ Mark: <code>{mark_price}</code>\n"
+            f"🔒 <b>Đã dời SL khóa hòa vốn (+phí sàn):</b> <code>{be_sl_price}</code>\n\n"
+            f"💡 <i>Kỷ luật v2.9.8: Vị thế đã được khóa rủi ro về 0 trước khi đợi TP1 (1.60R), "
+            f"tiếp tục gồng 35/35/30 tới TP1/TP2/TP3 mà không lo quay đầu thành lỗ!</i>"
+        )
+        markup = {"inline_keyboard": [
+            [{"text": "📊 Xem Vị Thế Sàn", "callback_data": "nav_positions"}, {"text": "🛡️ Kiểm Tra Kèo Bất Tử", "callback_data": "nav_immortal"}]
+        ]}
+        return await self.broadcast(text, reply_markup=markup)
+
+    async def notify_time_stop_24h(
+        self,
+        symbol: str,
+        exit_price: float | str,
+        pnl_pct: float = 0.0,
+        pnl_usdt: float = 0.0,
+        age_hours: float = 24.0,
+        timeout_hours: float = 24.0,
+    ) -> int:
+        """Tự động phát sóng thông báo đóng lệnh theo Time-Stop 24h (giải phóng slot vốn)."""
+        is_profit = pnl_usdt >= 0 and pnl_pct >= 0
+        pnl_emoji = "🟢" if is_profit else "🔴"
+        signed_pct = f"{pnl_pct:+.2f}%"
+        signed_usdt = f"{pnl_usdt:+.2f} USDT"
+        outcome_note = (
+            "Lệnh đóng trong trạng thái <b>DƯƠNG</b> (thu hồi lãi &amp; quay vòng vốn trước khi kẹt sideway)."
+            if is_profit
+            else "Chủ động đóng lệnh ù lì vượt trần thời gian, bảo toàn vốn gốc để nhường slot cho kèo mới."
+        )
+        text = (
+            f"⏱️ <b>[TIME-STOP {timeout_hours:.0f}H — GIẢI PHÓNG SLOT VỐN]</b> ⏱️\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"💎 Cặp: <code>{symbol}</code> | Tuổi lệnh: <b>{age_hours:.1f}h / {timeout_hours:.0f}h</b>\n"
+            f"⚡ Giá đóng: <code>{exit_price}</code> | Kết quả: {pnl_emoji} <b>{signed_usdt} ({signed_pct})</b>\n\n"
+            f"💡 <i>{outcome_note}</i>"
+        )
+        markup = {"inline_keyboard": [
+            [{"text": "🎯 Quét Radar Kèo Mới", "callback_data": "nav_scan"}, {"text": "📈 Lãi Lỗ Từng Coin", "callback_data": "nav_pnl"}]
+        ]}
+        return await self.broadcast(text, reply_markup=markup)
+
     # =========================================================================
     # UPDATE HANDLER
     # =========================================================================
@@ -605,8 +816,12 @@ class DedicatedTelegramBot:
                 await self._cmd_hourly_pulse(chat_id)
                 return
             elif cb_data == "nav_news":
-                await self.answer_callback_query(cb_id, text="📰 Jarvis đang tổng hợp điểm tin AI...")
+                await self.answer_callback_query(cb_id, text="📰 Jarvis đang đọc báo quốc tế & tổng hợp điểm tin...")
                 await self._cmd_news(chat_id)
+                return
+            elif cb_data == "nav_calendar":
+                await self.answer_callback_query(cb_id, text="📆 Đang tải lịch kinh tế Mỹ (CPI/FOMC/NFP)...")
+                await self._cmd_calendar(chat_id)
                 return
             elif cb_data == "nav_schedule":
                 await self.answer_callback_query(cb_id, text="📅 Đang tải lịch trình tác chiến 24/7...")
@@ -652,8 +867,13 @@ class DedicatedTelegramBot:
             await self._cmd_ai_audit_positions(chat_id, msg_id)
         elif lower_text in ("/pulse", "/nhipdap", "⚡ nhịp đập thị trường (pulse)", "⚡ nhịp đập thị trường", "nhịp đập", "pulse"):
             await self._cmd_hourly_pulse(chat_id, msg_id)
-        elif lower_text in ("/news", "/intel", "/tintuc", "📰 điểm tin ai (gemini)", "điểm tin", "tin tức", "news"):
+        elif lower_text in ("/news", "/intel", "/tintuc", "📰 điểm tin ai (gemini)", "📰 đọc báo & điểm tin ai", "điểm tin", "tin tức", "đọc báo", "news"):
             await self._cmd_news(chat_id, msg_id)
+        elif lower_text.startswith("/news ") or lower_text.startswith("/tintuc "):
+            sym_arg = clean_text.split(" ", 1)[1].strip() if " " in clean_text else ""
+            await self._cmd_news(chat_id, msg_id, symbol_arg=sym_arg)
+        elif lower_text in ("/calendar", "/cal", "/lichkinhte", "/kinhte", "📆 lịch kinh tế mỹ", "lịch kinh tế", "lịch kinh tế mỹ"):
+            await self._cmd_calendar(chat_id, msg_id)
         elif lower_text in ("/schedule", "/lich", "/lich_trinh", "📅 lịch trình tác chiến", "lịch trình", "schedule"):
             await self._cmd_schedule(chat_id, msg_id)
         elif lower_text in ("/pnl", "/profit", "📈 lãi lỗ chi tiết từng coin", "lãi lỗ", "pnl"):
@@ -664,7 +884,7 @@ class DedicatedTelegramBot:
             await self._action_toggle_ferrari(chat_id, msg_id)
         elif lower_text in ("/margin", "/health", "🏥 sức khỏe ký quỹ", "ký quỹ", "sức khỏe"):
             await self._cmd_margin_health(chat_id, msg_id)
-        elif lower_text in ("/ping", "📡 ping & vps health", "ping"):
+        elif lower_text in ("/ping", "/tgcheck", "📡 ping & vps health", "📡 kiểm tra kết nối", "kiểm tra kết nối", "ping"):
             await self._cmd_ping(chat_id, msg_id)
         elif lower_text in ("/top35", "/debate_menu", "🏛️ 35 top coin ai", "top coin", "chọn coin"):
             await self._cmd_debate_menu(chat_id, msg_id)
@@ -679,7 +899,7 @@ class DedicatedTelegramBot:
             await self._cmd_immortal(chat_id, msg_id)
         elif lower_text in ("/macro", "🚨 phân tích vĩ mô btc", "vĩ mô", "btc"):
             await self._cmd_macro(chat_id, msg_id)
-        elif lower_text in ("/forecast", "/growth", "🚀 dự báo lãi kép 300$/1000$", "dự báo", "lãi kép"):
+        elif lower_text in ("/forecast", "/growth", "🚀 dự báo lãi kép 300$/1000$", "🚀 dự báo lãi kép 500$/5y", "dự báo", "lãi kép"):
             await self._cmd_forecast(chat_id, msg_id)
         elif lower_text.startswith("/close ") or lower_text.startswith("/cls "):
             parts = clean_text.split()
@@ -708,25 +928,22 @@ class DedicatedTelegramBot:
 
     async def _cmd_help(self, chat_id: int, reply_to_id: Optional[int] = None) -> None:
         """Giao diện tổng hành dinh Jarvis Iron Man."""
+        watch_n = len(getattr(getattr(self.config, "ai", None), "watchlist", []) or []) or 27
         text = (
-            "🦾 <b>JARVIS QUANTUM AI - HỆ THỐNG PHÒNG THỦ &amp; GIAO DỊCH LƯỢNG TỬ MARK 85</b>\n"
+            "🦾 <b>JARVIS QUANTUM AI v2.9.8 — TRẠM ĐIỀU HÀNH HYBRID QUANT</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "<i>Chào Ngài Leon! Tôi là Jarvis - Trợ lý AI Định Lượng tối cao của ngài.\n"
-            "Toàn bộ 5 Đặc Vụ AI Hội Đồng Lượng Tử đang trực chiến 24/7 trên sàn Binance Futures "
-            "với kỷ luật bảo vệ an toàn vốn Zero-Liquidation.</i>\n\n"
+            "<i>Chào Ngài Leon! Hệ thống đang trực chiến 24/7 với phương pháp <b>Hybrid RS + SoftBE 0.45R + Time-Stop 24h</b> "
+            "(đã kiểm chứng 5 năm trên Binance Futures, tỷ lệ 57/62 tháng dương, MaxDD Fixed 6.30%).</i>\n\n"
             "⚡ <b>CÁC CHỨC NĂNG ĐIỀU KHIỂN NHANH (1-CHẠM):</b>\n"
-            "• 🧠 <b>AI Đánh Giá Vị Thế:</b> Gemini AI thẩm định sức khỏe lệnh đang mở &amp; đề xuất Hold/Lock BE/Early Cut\n"
-            "• 🎯 <b>Quét Kèo Tiềm Năng:</b> Gemini AI quét Top 15 Binance, lọc kèo Winrate 80%+ &amp; R:R 2:1+\n"
-            "• 💬 <b>Hỏi Trợ Lý Jarvis:</b> Chat trực tiếp với Gemini 3.5 Flash có bối cảnh thị trường thực tế (<code>/ask</code>)\n"
-            "• 📊 <b>Vị Thế Đang Mở:</b> Tra cứu giá vào, ROE% &amp; lệnh SL bảo vệ\n"
+            f"• 🎯 <b>Quét Kèo Tiềm Năng:</b> Quét toàn bộ rổ <code>CORE_{watch_n}</code> (BTC 4H Regime + RS Rank + Pullback/Donchian20) &amp; thẩm định Gemini AI\n"
+            "• 🧠 <b>AI Đánh Giá Vị Thế:</b> Gemini AI soi cấu trúc 1H/4H, tiến độ <code>+0.45R</code> &amp; đếm ngược <code>Time-Stop 24h</code>\n"
+            "• 📊 <b>Vị Thế Đang Mở:</b> Entry, Mark, PnL/R, trạng thái <b>BE thật trên sàn</b>, TP1/2/3 &amp; lệnh Limit GTX chờ khớp\n"
+            "• 🛡️ <b>Kèo Bất Tử (SoftBE 0.45R):</b> Kiểm tra xác nhận SL đã khóa Entry trên Binance &amp; khoảng cách tới <code>+0.45R</code>\n"
             "• 📈 <b>Lãi Lỗ Từng Coin:</b> Báo cáo sao kê chi tiết từng đồng coin hôm nay &amp; 7 ngày\n"
-            "• ⚡ <b>Nhịp Đập Thị Trường:</b> Đo mạch VPS, PnL tạm tính, vị thế &amp; Top 3 coin rình rập\n"
-            "• 📰 <b>Điểm Tin AI (Gemini):</b> Điểm tin vĩ mô Binance &amp; thế giới, chấm điểm tâm lý\n"
-            "• 📅 <b>Lịch Trình Tác Chiến:</b> Thời gian biểu vận hành và báo cáo định kỳ 24/7\n"
-            "• 🏛️ <b>35 Top Coin AI:</b> Bảng chọn nhanh 35 coin để triệu tập 5 AI tranh biện\n"
-            "• 🚀 <b>Dự Báo Lãi Kép:</b> Lộ trình toán học chinh phục $300 / $500 / $1000 USDT\n"
-            "• 🛡️ <b>Kèo Bất Tử (BE):</b> Tự động khóa lãi và chuyển trạng thái 100% Risk-Free\n"
-            "• ⚡ <b>Trạng Thái Hệ Thống:</b> Kiểm tra phiên bản v2.9.0 &amp; đòn bẩy an toàn\n"
+            "• ⚡ <b>Nhịp Đập Thị Trường:</b> Đo mạch VPS, NAV, vị thế mở &amp; Top Radar theo thời gian thực\n"
+            "• 💬 <b>Hỏi Trợ Lý Jarvis:</b> Chat trực tiếp với Gemini 3.5 Flash kèm dữ liệu sàn + luật v2.9.8 (<code>/ask</code>)\n"
+            "• 🚀 <b>Dự Báo Tăng Trưởng:</b> Benchmark 5 năm Fixed Risk (6.30% DD) vs Compounding (22.45% DD)\n"
+            "• ⚡ <b>Trạng Thái Hệ Thống:</b> Kiểm tra phiên bản <code>v2.9.8</code>, SoftBE, Time-Stop &amp; Vol-Targeting\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
             "<i>💡 Mẹo: Ngài có thể bấm trực tiếp các nút chọn bên dưới mà không cần gõ lệnh!</i>"
         )
@@ -744,48 +961,58 @@ class DedicatedTelegramBot:
         )
 
     async def _cmd_forecast(self, chat_id: int, reply_to_id: Optional[int] = None) -> None:
-        """Dự báo lộ trình lãi kép toán học chinh phục $300 / $500 / $1000 USDT."""
+        """Dự báo tăng trưởng dựa trên kiểm chứng thực nghiệm 5 năm Hybrid SoftBE 0.45R + Time-Stop 24h (2021–2026)."""
         try:
             from exchange.binance_client import BinanceFuturesClient
 
             client = BinanceFuturesClient(self.config)
-            equity = float(await client.get_account_equity() or 92.21)
+            equity = float(await client.get_account_equity() or 0.0)
             await client.close()
+            display_eq = equity if equity > 0 else 500.0
+            eq_note = "" if equity > 0 else " <i>(mốc tham chiếu)</i>"
 
-            targets = [300.0, 500.0, 1000.0]
-            rates = [
-                ("Bảo thủ bền vững (+5.0%/ngày)", 0.05),
-                ("Đều đặn hiện tại (+7.5%/ngày)", 0.075),
-                ("Ferrari Mode siêu tốc (+10.0%/ngày)", 0.10)
-            ]
+            # Verified 5Y backtest benchmarks (2021-11 -> 2026-12, 18 coins, 3,804 trades):
+            # - Fixed 2.5% Risk on 500 USDT: +9,179.15 USDT (+1,835.8% cumulative = ~+30.6%/month simple),
+            #   WR 77.76%, 57/62 green months (91.9%), MaxDD 6.30%, AvgHold 27.1h.
+            # - Compounding 2.5% NAV: 5Y MaxDD 22.45% (vs 51.12% Strict BE); 371d PF 2.69, 13/14 green months, MaxDD 19.41%.
+            fixed_monthly_rate = 0.306
+            m1_fixed = display_eq * fixed_monthly_rate
+            m6_fixed = display_eq * fixed_monthly_rate * 6.0
+            y1_fixed = display_eq * fixed_monthly_rate * 12.0
+
+            risk_base = float(getattr(getattr(self.config, "risk", None), "risk_per_signal_pct", 2.0) or 2.0)
+            risk_cap = float(getattr(getattr(self.config, "execution", None), "max_calibrated_risk_pct", 2.5) or 2.5)
+            small_cap_warn = ""
+            if 0 < equity < 200.0:
+                small_cap_warn = (
+                    f"\n⚠️ <b>CẢNH BÁO VỐN NHỎ (&lt;$200):</b> Với <code>${equity:,.2f}</code>, mỗi lệnh rủi ro "
+                    f"<code>{risk_cap:.1f}%</code> chỉ bằng <code>${equity * risk_cap / 100.0:.2f}</code> nên một số cặp coin "
+                    f"có <code>minNotional</code>/<code>stepSize</code> lớn có thể làm rủi ro thực tăng lên <b>3%–5%/lệnh</b> "
+                    f"hoặc không chia được 3 TP chuẩn. Mức vốn tối ưu để chạy mượt toàn bộ rổ CORE_27 là <b>$300–$500 USDT</b>.\n"
+                )
 
             lines = [
-                "🚀 <b>BẢN DỰ BÁO LÃI KÉP JARVIS - LỘ TRÌNH CHINH PHỤC $300 / $500 / $1000</b>",
+                "🚀 <b>DỰ BÁO TĂNG TRƯỞNG THỰC NGHIỆM 5 NĂM (v2.9.8)</b>",
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
-                f"💰 <b>Vốn thực tế hiện tại:</b> <code>${equity:.2f} USDT</code>\n",
-                "📊 <b>THỜI GIAN DỰ KIẾN ĐẠT CÁC CỘT MỐC LỚN:</b>\n"
+                f"💰 <b>Vốn hiện tại:</b> <code>${display_eq:,.2f} USDT</code>{eq_note}",
+                f"⚙️ <b>Cấu hình:</b> <code>SoftBE 0.45R + Time-Stop 24h | Risk {risk_base:.1f}%–{risk_cap:.1f}%</code>\n",
+                "📊 <b>1. KỶ LUẬT FIXED RISK (RÚT LÃI ĐỊNH KỲ — AN TOÀN TỐI ĐA):</b>",
+                "• Chuẩn kiểm chứng 5 năm (<code>500$</code> cố định): <b>+9,179 USDT</b> | <b>57/62 tháng dương (91.9%)</b>",
+                "• WinRate: <b>77.76%</b> | MaxDD: <b>6.30%</b> | Chuỗi thua dài nhất: <b>7</b>",
+                f"• Quy đổi theo vốn <code>${display_eq:,.0f}</code> (~<b>+30.6%/tháng</b> tuyến tính):",
+                f"  ◦ 1 tháng: <b>+${m1_fixed:,.2f}</b> | 6 tháng: <b>+${m6_fixed:,.2f}</b> | 1 năm: <b>+${y1_fixed:,.2f}</b>\n",
+                "⚡ <b>2. CHẾ ĐỘ LÃI KÉP ĐỘNG (COMPOUNDING 2.5% NAV):</b>",
+                "• Backtest 5 năm (<code>2021–2026</code>): <b>MaxDD 22.45%</b> (giảm hơn một nửa so với <code>51.12%</code> của bản cũ).",
+                "• Kiểm chứng 371 ngày (<code>25 coin</code>): <b>PF 2.69</b> | <b>13/14 tháng dương</b> | <b>MaxDD 19.41%</b>.",
+                "• Quy tắc vàng thực chiến: Kết hợp <b>Fixed Risk</b> hoặc <b>rút 30%–50% lãi mỗi tháng</b> để khóa thành quả!",
+                small_cap_warn,
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+                "🛡️ <b>GHI CHÚ THỰC TẾ:</b>\n"
+                "• Dữ liệu 5 năm (<code>3,804</code> lệnh, <code>18</code> coin) đã tính đủ phí <code>0.04%/chiều</code> &amp; ưu tiên dính SL trước trong cùng nến 1H.\n"
+                "• Bảo vệ đa tầng: Zero-Liquidation + Smooth DD Throttle + Volatility Halt 4.5σ.",
             ]
-
-            for label, r in rates:
-                lines.append(f"⚡ <b>Kịch bản {label}:</b>")
-                for tgt in targets:
-                    if tgt <= equity:
-                        lines.append(f"  • Mốc <b>${int(tgt)} USDT</b>: 🟢 <i>ĐÃ ĐẠT!</i>")
-                    else:
-                        days = math.ceil(math.log(tgt / equity) / math.log(1 + r))
-                        target_mult = tgt / equity
-                        lines.append(f"  • Mốc <b>${int(tgt)} USDT</b> (x{target_mult:.1f} vốn): <b>~{days} ngày</b> giao dịch")
-                lines.append("")
-
-            lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-            lines.append(
-                "🎯 <b>MỤC TIÊU VÀNG CHO NGÀY TIẾP THEO:</b>\n"
-                f"• Target lợi nhuận: <b>+${equity * 0.05:.2f} đến +${equity * 0.075:.2f} USDT</b> (+5% - 7.5% NAV)\n"
-                "• Kỷ luật sắt Zero-Liquidation: Tối đa 2-3 lệnh cùng lúc, không gồng lỗ.\n"
-                "• Bảo toàn vốn là chìa khóa của lãi kép: Thà bỏ lỡ cơ hội còn hơn để mất vốn!\n"
-                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                "🦾 <i>Jarvis: 'Hãy kiên định thưa Ngài Leon, thời gian và toán học đứng về phía chúng ta!'</i>"
-            )
+            # Filter out empty small_cap_warn line cleanly
+            lines = [ln for ln in lines if ln != ""]
 
             await self.send_message(
                 chat_id,
@@ -797,12 +1024,13 @@ class DedicatedTelegramBot:
                         {"text": "📊 Xem Vị Thế Đang Mở", "callback_data": "nav_positions"}
                     ],
                     [
-                        {"text": "🏛️ Chọn 35 Top Coin", "callback_data": "nav_debate_menu"}
+                        {"text": "📰 Đọc Báo Thị Trường", "callback_data": "nav_news"},
+                        {"text": "📆 Lịch Kinh Tế Mỹ", "callback_data": "nav_calendar"}
                     ]
                 ]}
             )
         except Exception as e:
-            await self.send_message(chat_id, f"❌ <i>Lỗi dự báo lãi kép: {e}</i>", reply_to_message_id=reply_to_id)
+            await self.send_message(chat_id, f"❌ <i>Lỗi dự báo tăng trưởng: {e}</i>", reply_to_message_id=reply_to_id)
 
     async def _cmd_debate_menu(self, chat_id: int, reply_to_id: Optional[int] = None) -> None:
         """Hiển thị bảng chọn 35 Top Coin bằng nút bấm Inline."""
@@ -870,8 +1098,317 @@ class DedicatedTelegramBot:
                 reply_to_message_id=reply_to_id,
             )
 
+    @staticmethod
+    def _fmt_px(val: float) -> str:
+        """Formats prices preserving precision for micro-cap and large-cap pairs alike."""
+        if val <= 0:
+            return "N/A"
+        if val >= 1000:
+            return f"{val:,.2f}"
+        if val >= 10:
+            return f"{val:.3f}".rstrip("0").rstrip(".")
+        if val >= 1:
+            return f"{val:.4f}".rstrip("0").rstrip(".")
+        return f"{val:.6f}".rstrip("0").rstrip(".")
+
+    def _resolve_db_path_safe(self) -> Optional[str]:
+        """Resolves live SQLite DB path consistently across headless Watchdog and frozen Desktop AppData modes."""
+        try:
+            from backend.runtime.server import resolve_db_path
+            return resolve_db_path(self.config, getattr(self.config, "data_dir", "./data"))
+        except Exception:
+            return getattr(self.config, "database_file", None) or os.path.join(
+                getattr(self.config, "data_dir", "./data"), "trading_state.db"
+            )
+
+    def _resolve_ai_scan_cache_path(self) -> Optional[str]:
+        """Resolves ai_last_scan.json prioritizing explicit config dir or frozen AppData runtime dir."""
+        import sys
+
+        cfg_dir = getattr(self.config, "data_dir", "./data")
+        candidates = [
+            os.path.join(cfg_dir, "ai_last_scan.json"),
+            os.path.join(cfg_dir, "data", "ai_last_scan.json"),
+        ]
+        try:
+            from backend.runtime.handshake import get_default_data_dir
+            app_cache = os.path.join(get_default_data_dir(), "data", "ai_last_scan.json")
+            if getattr(sys, "frozen", False):
+                candidates.insert(0, app_cache)
+            else:
+                candidates.append(app_cache)
+        except Exception:
+            pass
+        candidates.append(os.path.join("./data", "ai_last_scan.json"))
+        for p in candidates:
+            if p and os.path.exists(p):
+                return p
+        return candidates[0] if candidates else None
+
+    def _load_active_signal_map(self) -> Dict[str, Dict[str, Any]]:
+        """Reads active DB signals (created_at, initial stop_loss, take_profits) in read-only mode."""
+        out: Dict[str, Dict[str, Any]] = {}
+        try:
+            import sqlite3
+
+            db_path = self._resolve_db_path_safe()
+            if not db_path or not os.path.exists(db_path):
+                return out
+            uri = f"file:{os.path.abspath(db_path)}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=3.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT signal_id, symbol, side, state, stop_loss, take_profits_json, created_at
+                    FROM signals
+                    WHERE state IN ('ENTRY_PENDING', 'PARTIALLY_FILLED', 'OPEN_PROTECTED', 'EXITING')
+                    ORDER BY created_at DESC
+                    """
+                ).fetchall()
+            finally:
+                conn.close()
+
+            for row in rows:
+                sym = str(row["symbol"] or "").upper()
+                if not sym or sym in out:
+                    continue
+                tps: List[float] = []
+                raw_tps = row["take_profits_json"]
+                if raw_tps:
+                    try:
+                        parsed = json.loads(raw_tps)
+                        if isinstance(parsed, list):
+                            tps = [float(x) for x in parsed if float(x) > 0]
+                    except Exception:
+                        pass
+                init_sl: Optional[float] = None
+                if row["stop_loss"]:
+                    try:
+                        init_sl = float(row["stop_loss"])
+                    except Exception:
+                        pass
+                age_hours: Optional[float] = None
+                c_raw = str(row["created_at"] or "").strip()
+                if c_raw:
+                    try:
+                        if "T" not in c_raw and " " in c_raw:
+                            c_raw = c_raw.replace(" ", "T", 1)
+                        created_dt = datetime.datetime.fromisoformat(c_raw.replace("Z", "+00:00"))
+                        if created_dt.tzinfo is None:
+                            created_dt = created_dt.replace(tzinfo=datetime.timezone.utc)
+                        now_utc = datetime.datetime.now(datetime.timezone.utc)
+                        age_hours = max(0.0, (now_utc - created_dt.astimezone(datetime.timezone.utc)).total_seconds() / 3600.0)
+                    except Exception:
+                        pass
+                out[sym] = {
+                    "signal_id": row["signal_id"],
+                    "state": row["state"],
+                    "initial_sl": init_sl,
+                    "take_profits": tps,
+                    "age_hours": age_hours,
+                }
+        except Exception:
+            pass
+        return out
+
+    def _extract_pending_limit_orders(
+        self, open_orders: Optional[List[Dict[str, Any]]]
+    ) -> List[Dict[str, Any]]:
+        """Extracts unfilled non-reduceOnly LIMIT (GTX) entry orders from Binance openOrders."""
+        pending: List[Dict[str, Any]] = []
+        for o in (open_orders or []):
+            ot = str(o.get("type", o.get("order_type", ""))).upper()
+            is_ro = str(o.get("reduceOnly", False)).lower() == "true" or o.get("reduceOnly") is True
+            if ot == "LIMIT" and not is_ro:
+                try:
+                    px = float(o.get("price") or 0.0)
+                    qty = float(o.get("origQty") or o.get("quantity") or 0.0)
+                    if px > 0 and qty > 0:
+                        pending.append({
+                            "symbol": str(o.get("symbol", "")).upper(),
+                            "side": str(o.get("side", "")).upper(),
+                            "price": px,
+                            "qty": qty,
+                            "notional": round(px * qty, 2),
+                            "tif": str(o.get("timeInForce", "")).upper(),
+                        })
+                except Exception:
+                    pass
+        return pending
+
+    def _extract_position_telemetry(
+        self,
+        p: Dict[str, Any],
+        algo_orders: Optional[List[Dict[str, Any]]],
+        open_orders: Optional[List[Dict[str, Any]]],
+        signal_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Unified position telemetry: real SL/BE verification, +R toward SoftBE 0.45R, TP1/2/3 & Time-Stop 24h."""
+        sym = str(p.get("symbol", "")).upper()
+        amt_str = p.get("positionAmt", p.get("contracts", p.get("amount", "0")))
+        amt = float(amt_str)
+        is_long = amt >= 0
+        side = "LONG" if is_long else "SHORT"
+        entry_p = float(p.get("entryPrice") or p.get("entry_price") or 0.0)
+        mark_p = float(p.get("markPrice") or p.get("mark_price") or 0.0)
+        unpnl = float(p.get("unRealizedProfit") or p.get("unrealized_pnl") or 0.0)
+        lev = int(p.get("leverage") or 20)
+        margin_type = str(p.get("marginType", "cross")).upper()
+        notional = abs(amt * mark_p)
+        margin = (notional / lev) if lev > 0 else 0.0
+        roe_pct = (unpnl / margin * 100.0) if margin > 0 else 0.0
+
+        # Real Stop Loss on Binance
+        sl_price: Optional[float] = None
+        for o in (algo_orders or []):
+            if str(o.get("symbol", "")).upper() == sym:
+                ot = str(o.get("orderType", o.get("order_type", ""))).upper()
+                if "STOP" in ot and "TAKE_PROFIT" not in ot:
+                    val = float(o.get("triggerPrice", o.get("trigger_price", 0)) or 0.0)
+                    if val > 0:
+                        sl_price = val
+                        break
+        if not sl_price:
+            for o in (open_orders or []):
+                if str(o.get("symbol", "")).upper() == sym:
+                    ot = str(o.get("type", o.get("order_type", ""))).upper()
+                    if "STOP" in ot and "TAKE_PROFIT" not in ot:
+                        val = float(o.get("stopPrice", o.get("price", 0)) or 0.0)
+                        if val > 0:
+                            sl_price = val
+                            break
+
+        # Open TP orders on Binance
+        tp_prices: List[float] = []
+        for o in (open_orders or []):
+            if str(o.get("symbol", "")).upper() != sym:
+                continue
+            ot = str(o.get("type", o.get("order_type", ""))).upper()
+            is_ro = str(o.get("reduceOnly", False)).lower() == "true" or o.get("reduceOnly") is True
+            if "TAKE_PROFIT" in ot or (ot == "LIMIT" and is_ro):
+                px = float(o.get("stopPrice") or o.get("price") or 0.0)
+                if px > 0 and px not in tp_prices:
+                    tp_prices.append(px)
+        tp_prices.sort(reverse=(not is_long))
+
+        sig_info = (signal_map or {}).get(sym, {})
+        db_tps: List[float] = sig_info.get("take_profits") or []
+        if not tp_prices and db_tps:
+            tp_prices = sorted([float(x) for x in db_tps if float(x) > 0], reverse=(not is_long))
+
+        # TRUE Breakeven check (only when actual SL on Binance locks >= entry)
+        is_be_locked = False
+        is_profit_locked = False
+        if sl_price and entry_p > 0:
+            if is_long:
+                is_be_locked = sl_price >= entry_p * 1.0005
+                is_profit_locked = sl_price >= entry_p * 1.01
+            else:
+                is_be_locked = sl_price <= entry_p * 0.9995
+                is_profit_locked = sl_price <= entry_p * 0.99
+
+        # Policy settings (SoftBE 0.45R & Time-Stop 24h)
+        exec_cfg = getattr(self.config, "execution", None)
+        soft_be_enabled = bool(getattr(exec_cfg, "soft_be_enabled", True))
+        try:
+            soft_be_r_target = float(getattr(exec_cfg, "soft_be_r_multiple", 0.45) or 0.45)
+        except Exception:
+            soft_be_r_target = 0.45
+        try:
+            stale_timeout_h = float(getattr(exec_cfg, "stale_position_timeout_hours", 24.0) or 24.0)
+        except Exception:
+            stale_timeout_h = 24.0
+
+        # Reference initial SL for true 1R computation
+        init_sl = sig_info.get("initial_sl")
+        ref_sl: Optional[float] = None
+        if init_sl and entry_p > 0:
+            if (is_long and init_sl < entry_p) or ((not is_long) and init_sl > entry_p):
+                ref_sl = float(init_sl)
+        if ref_sl is None and sl_price and not is_be_locked and entry_p > 0:
+            if (is_long and sl_price < entry_p) or ((not is_long) and sl_price > entry_p):
+                ref_sl = sl_price
+
+        current_r: Optional[float] = None
+        soft_be_trigger_px: Optional[float] = None
+        soft_be_progress_pct: Optional[float] = None
+        if ref_sl and entry_p > 0 and mark_p > 0:
+            sl_dist = (entry_p - ref_sl) if is_long else (ref_sl - entry_p)
+            if sl_dist > 0:
+                fav_move = (mark_p - entry_p) if is_long else (entry_p - mark_p)
+                current_r = fav_move / sl_dist
+                soft_be_trigger_px = (
+                    entry_p + sl_dist * soft_be_r_target if is_long else entry_p - sl_dist * soft_be_r_target
+                )
+                if soft_be_r_target > 0:
+                    soft_be_progress_pct = max(0.0, min(100.0, (current_r / soft_be_r_target) * 100.0))
+
+        age_hours: Optional[float] = sig_info.get("age_hours")
+        ts_remaining_h: Optional[float] = (
+            max(0.0, stale_timeout_h - age_hours)
+            if (age_hours is not None and stale_timeout_h > 0)
+            else None
+        )
+
+        return {
+            "symbol": sym,
+            "amt": amt,
+            "side": side,
+            "is_long": is_long,
+            "entry_price": entry_p,
+            "mark_price": mark_p,
+            "unpnl": unpnl,
+            "leverage": lev,
+            "margin_type": margin_type,
+            "notional": notional,
+            "margin": margin,
+            "roe_pct": roe_pct,
+            "sl_price": sl_price,
+            "ref_sl": ref_sl,
+            "tp_prices": tp_prices,
+            "is_be_locked": is_be_locked,
+            "is_profit_locked": is_profit_locked,
+            "soft_be_enabled": soft_be_enabled,
+            "soft_be_r_target": soft_be_r_target,
+            "current_r": current_r,
+            "soft_be_trigger_px": soft_be_trigger_px,
+            "soft_be_progress_pct": soft_be_progress_pct,
+            "age_hours": age_hours,
+            "stale_timeout_h": stale_timeout_h,
+            "time_stop_remaining_h": ts_remaining_h,
+        }
+
+    def _format_position_r_and_ts_lines(self, t: Dict[str, Any]) -> str:
+        """Formats R-multiple, SoftBE 0.45R trigger/status, TP levels, and Time-Stop 24h countdown."""
+        parts: List[str] = []
+        r_str = f"{t['current_r']:+.2f}R" if t["current_r"] is not None else "N/A"
+        if t["is_profit_locked"]:
+            be_line = f"  Tiến độ R: <b>{r_str}</b> | 🔥 <b>ĐÃ KHÓA LÃI DƯƠNG</b>"
+        elif t["is_be_locked"]:
+            be_line = f"  Tiến độ R: <b>{r_str}</b> | 🛡️ <b>ĐÃ KHÓA BE (0 RỦI RO)</b>"
+        elif t["soft_be_trigger_px"] is not None:
+            pct = t["soft_be_progress_pct"] or 0.0
+            be_line = (
+                f"  Tiến độ R: <b>{r_str}</b> / <code>+{t['soft_be_r_target']:.2f}R</code> ({pct:.0f}%) "
+                f"| Mốc SoftBE: <code>{self._fmt_px(t['soft_be_trigger_px'])}</code>"
+            )
+        else:
+            be_line = f"  Tiến độ R: <b>{r_str}</b> | Chờ kích hoạt SoftBE <code>+{t['soft_be_r_target']:.2f}R</code>"
+        parts.append(be_line)
+
+        if t["tp_prices"]:
+            tp_tags = [f"TP{idx}: <code>{self._fmt_px(px)}</code>" for idx, px in enumerate(t["tp_prices"][:3], 1)]
+            parts.append(f"  Mục tiêu: {' | '.join(tp_tags)}")
+
+        if t["age_hours"] is not None and t["stale_timeout_h"] > 0:
+            rem_h = t["time_stop_remaining_h"] if t["time_stop_remaining_h"] is not None else 0.0
+            ts_badge = "⚠️ Sắp kích hoạt Time-Stop" if rem_h <= 2.0 else f"còn <code>{rem_h:.1f}h</code>"
+            parts.append(f"  ⏱️ Tuổi lệnh: <code>{t['age_hours']:.1f}h / {t['stale_timeout_h']:.0f}h</code> ({ts_badge})")
+        return "\n".join(parts)
+
     async def _cmd_positions(self, chat_id: int, reply_to_id: Optional[int] = None) -> None:
-        """Tra cứu chi tiết các vị thế đang mở trên Binance Futures."""
+        """Tra cứu chi tiết các vị thế đang mở & lệnh Limit GTX chờ khớp trên Binance Futures."""
         try:
             from exchange.binance_client import BinanceFuturesClient
 
@@ -881,67 +1418,75 @@ class DedicatedTelegramBot:
             open_orders = await client.get_open_orders()
             await client.close()
 
+            pending_limits = self._extract_pending_limit_orders(open_orders)
+
             if not positions:
+                lines = [
+                    "📊 <b>VỊ THẾ ĐANG MỞ (BINANCE FUTURES v2.9.8)</b>",
+                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+                    "<i>Thưa Ngài Leon, hiện tại không có vị thế nào đang mở. Toàn bộ tài khoản an toàn 100%.</i>",
+                ]
+                if pending_limits:
+                    lines.append("\n⏳ <b>LỆNH MAKER LIMIT (GTX) ĐANG RÌNH KHỚP:</b>")
+                    for lo in pending_limits[:5]:
+                        s_em = "🟢 LONG" if lo["side"] == "BUY" else "🔴 SHORT"
+                        lines.append(
+                            f"• <b>{lo['symbol']}</b> | {s_em} @ <code>{self._fmt_px(lo['price'])}</code> "
+                            f"(${lo['notional']:.2f}, <code>{lo['tif'] or 'LIMIT'}</code>)"
+                        )
                 await self.send_message(
                     chat_id,
-                    "📊 <b>VỊ THẾ ĐANG MỞ (BINANCE FUTURES)</b>\n"
-                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                    "<i>Thưa Ngài Leon, hiện tại không có vị thế nào đang mở. Toàn bộ tài khoản an toàn 100%.</i>",
+                    "\n".join(lines),
                     reply_to_message_id=reply_to_id,
                     reply_markup=get_main_inline_keyboard()
                 )
                 return
 
+            signal_map = self._load_active_signal_map()
             total_upnl = Decimal("0.0")
             lines = [
-                f"📊 <b>VỊ THẾ ĐANG NẮM GIỮ ({len(positions)} Vị thế)</b>",
+                f"📊 <b>VỊ THẾ ĐANG NẮM GIỮ ({len(positions)} Vị thế — v2.9.8)</b>",
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
             ]
 
             for p in positions:
-                sym = p.get("symbol", "")
-                amt_str = p.get("positionAmt", p.get("contracts", p.get("amount", "0")))
-                amt = float(amt_str)
-                side = "SHORT" if amt < 0 else "LONG"
-                entry_p = float(p.get("entryPrice") or p.get("entry_price") or 0.0)
-                mark_p = float(p.get("markPrice") or p.get("mark_price") or 0.0)
-                unpnl = float(p.get("unRealizedProfit") or p.get("unrealized_pnl") or 0.0)
-                lev = int(p.get("leverage") or 20)
-                margin_type = str(p.get("marginType", "cross")).upper()
-                notional = abs(amt * mark_p)
-                margin = (notional / lev) if lev > 0 else 0.0
-                roe_pct = (unpnl / margin * 100) if margin > 0 else 0.0
+                t = self._extract_position_telemetry(p, algo_orders, open_orders, signal_map)
+                sym = t["symbol"]
+                entry_p = t["entry_price"]
+                mark_p = t["mark_price"]
+                unpnl = t["unpnl"]
+                roe_pct = t["roe_pct"]
                 total_upnl += Decimal(str(unpnl))
 
                 pnl_emoji = "🟢" if unpnl >= 0 else "🔴"
                 pnl_sign = "+" if unpnl >= 0 else ""
 
-                # Quét giá SL
-                sl_price = None
-                for o in (algo_orders or []):
-                    if str(o.get("symbol", "")).upper() == sym.upper():
-                        ot = str(o.get("orderType", o.get("order_type", ""))).upper()
-                        if "STOP" in ot:
-                            sl_price = float(o.get("triggerPrice", o.get("trigger_price", 0)))
-                            break
-                if not sl_price:
-                    for o in (open_orders or []):
-                        if str(o.get("symbol", "")).upper() == sym.upper():
-                            ot = str(o.get("type", o.get("order_type", ""))).upper()
-                            if "STOP" in ot:
-                                sl_price = float(o.get("stopPrice", o.get("price", 0)))
-                                break
-
-                sl_badge = f"🛡️ Đã cài SL: <code>{sl_price}</code>" if sl_price else "⚠️ CHƯA CÓ SL"
-                be_badge = "🔥 <b>KÈO BẤT TỬ</b>" if roe_pct >= 15.0 else ""
+                sl_badge = f"🛡️ Đã cài SL: <code>{t['sl_price']}</code>" if t["sl_price"] else "⚠️ CHƯA CÓ SL"
+                if t["is_profit_locked"]:
+                    be_badge = "🔥 <b>[KÈO BẤT TỬ + LÃI]</b>"
+                elif t["is_be_locked"]:
+                    be_badge = "🛡️ <b>[KÈO BẤT TỬ BE]</b>"
+                else:
+                    be_badge = ""
 
                 lines.append(
-                    f"• <b>{sym}</b> | <code>{side} {lev}x ({margin_type})</code> {be_badge}\n"
+                    f"• <b>{sym}</b> | <code>{t['side']} {t['leverage']}x ({t['margin_type']})</code> {be_badge}\n"
                     f"  Entry: <code>{entry_p}</code> ➔ Mark: <code>{mark_p}</code>\n"
                     f"  PnL: {pnl_emoji} <b>{pnl_sign}{unpnl:.2f} USDT ({pnl_sign}{roe_pct:.1f}% ROE)</b>\n"
-                    f"  Ký quỹ: <code>{margin:.2f} USDT</code> ({abs(amt):g} coin)\n"
+                    f"  Ký quỹ: <code>{t['margin']:.2f} USDT</code> ({abs(t['amt']):g} coin)\n"
                     f"  Bảo vệ: {sl_badge}\n"
+                    + self._format_position_r_and_ts_lines(t)
+                    + "\n"
                 )
+
+            if pending_limits:
+                lines.append("⏳ <b>LỆNH MAKER LIMIT (GTX) ĐANG CHỜ KHỚP:</b>")
+                for lo in pending_limits[:4]:
+                    s_em = "🟢 LONG" if lo["side"] == "BUY" else "🔴 SHORT"
+                    lines.append(
+                        f"• <b>{lo['symbol']}</b> | {s_em} @ <code>{self._fmt_px(lo['price'])}</code> (${lo['notional']:.2f})"
+                    )
+                lines.append("")
 
             upnl_emoji = "🟢" if total_upnl >= Decimal("0") else "🔴"
             lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
@@ -954,7 +1499,7 @@ class DedicatedTelegramBot:
                 ],
                 [
                     {"text": "📈 Lãi Lỗ Từng Coin", "callback_data": "nav_pnl"},
-                    {"text": "🛡️ Kèo Bất Tử (BE)", "callback_data": "nav_immortal"}
+                    {"text": "🛡️ Kèo Bất Tử (SoftBE)", "callback_data": "nav_immortal"}
                 ],
                 [
                     {"text": "🏥 Sức Khỏe Ký Quỹ", "callback_data": "nav_margin"},
@@ -1014,36 +1559,15 @@ class DedicatedTelegramBot:
             )
 
             engine = QuantumAIEngine(config=self.config, binance_client=client)
+            signal_map = self._load_active_signal_map()
             pos_analyses = []
             now_vn = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7)))
             now_str = now_vn.strftime("%H:%M:%S %d/%m/%Y")
 
             for p in positions:
-                sym = p.get("symbol", "")
-                amt = float(p.get("positionAmt", p.get("contracts", p.get("amount", "0"))))
-                side = "SHORT" if amt < 0 else "LONG"
-                entry_p = float(p.get("entryPrice") or p.get("entry_price") or 0.0)
-                mark_p = float(p.get("markPrice") or p.get("mark_price") or 0.0)
-                unpnl = float(p.get("unRealizedProfit") or p.get("unrealized_pnl") or 0.0)
-                lev = int(p.get("leverage") or 20)
-                notional = abs(amt * mark_p)
-                margin = (notional / lev) if lev > 0 else 0.0
-                roe_pct = (unpnl / margin * 100) if margin > 0 else 0.0
-
-                sl_price = None
-                for o in (algo_orders or []):
-                    if str(o.get("symbol", "")).upper() == sym.upper():
-                        ot = str(o.get("orderType", o.get("order_type", ""))).upper()
-                        if "STOP" in ot:
-                            sl_price = float(o.get("triggerPrice", o.get("trigger_price", 0)))
-                            break
-                if not sl_price:
-                    for o in (open_orders or []):
-                        if str(o.get("symbol", "")).upper() == sym.upper():
-                            ot = str(o.get("type", o.get("order_type", ""))).upper()
-                            if "STOP" in ot:
-                                sl_price = float(o.get("stopPrice", o.get("price", 0)))
-                                break
+                t = self._extract_position_telemetry(p, algo_orders, open_orders, signal_map)
+                sym = t["symbol"]
+                entry_p = t["entry_price"]
 
                 kline_info = {}
                 try:
@@ -1053,15 +1577,22 @@ class DedicatedTelegramBot:
 
                 pos_analyses.append({
                     "symbol": sym,
-                    "side": side,
-                    "leverage": lev,
+                    "side": t["side"],
+                    "leverage": t["leverage"],
                     "entry_price": entry_p,
-                    "mark_price": mark_p,
-                    "unpnl": unpnl,
-                    "roe_pct": round(roe_pct, 2),
-                    "margin": round(margin, 2),
-                    "has_sl": bool(sl_price),
-                    "sl_price": sl_price,
+                    "mark_price": t["mark_price"],
+                    "unpnl": t["unpnl"],
+                    "roe_pct": round(t["roe_pct"], 2),
+                    "margin": round(t["margin"], 2),
+                    "has_sl": bool(t["sl_price"]),
+                    "sl_price": t["sl_price"],
+                    "is_be_locked": t["is_be_locked"],
+                    "current_r": round(t["current_r"], 2) if t["current_r"] is not None else None,
+                    "soft_be_r_target": t["soft_be_r_target"],
+                    "soft_be_trigger_px": t["soft_be_trigger_px"],
+                    "age_hours": round(t["age_hours"], 1) if t["age_hours"] is not None else None,
+                    "time_stop_remaining_h": round(t["time_stop_remaining_h"], 1) if t["time_stop_remaining_h"] is not None else None,
+                    "tp_prices": t["tp_prices"][:3],
                     "rsi_1h": round(kline_info.get("rsi", 50.0), 1),
                     "trend_4h": kline_info.get("trend_4h", "CHOPPY"),
                     "support_1h": kline_info.get("support_1h", entry_p * 0.98),
@@ -1077,19 +1608,24 @@ class DedicatedTelegramBot:
             except Exception:
                 pass
 
-            prompt = f"""You are the Chief Quantitative Risk Officer & Tactical Executioner for an institutional Binance USD-M Futures desk.
-Analyze these currently open positions with real-time technical indicators:
+            prompt = f"""You are the Chief Quantitative Risk Officer for an institutional Binance USD-M Futures desk running Hybrid RS + SoftBE 0.45R + Time-Stop 24h (v2.9.8).
+Strategy policy context:
+- SoftBE: SL automatically moves to Entry+fee once position hits +{pos_analyses[0]['soft_be_r_target'] if pos_analyses else 0.45:.2f}R.
+- Time-Stop: Positions not hitting TP1 (1.60R) within 24h are automatically closed to recycle capital slots.
+- Take-Profit split: 35% @ TP1 (1.6R), 35% @ TP2 (2.8R), 30% @ TP3 (4.5R).
+
+Analyze these currently open positions with live telemetry & technical indicators:
 - BTC Context: ${btc_p:,.2f} ({btc_chg:+.2f}% 24h)
 - Open Positions ({len(pos_analyses)}): {json.dumps(pos_analyses, ensure_ascii=False)}
 
 For EACH position, provide an institutional assessment:
 1. "health": "STRONG" (momentum favoring trade) or "NEUTRAL" (normal consolidation) or "HIGH_RISK" (structure broken / reversal danger)
 2. "action": "HOLD" or "LOCK_BE" or "PARTIAL_TP" or "EARLY_CUT"
-3. "action_label": Vietnamese short action title (e.g. "Tiếp Tục Gồng", "Dời SL Hòa Vốn (BE)", "Chốt Lời 50%", "Cắt Lỗ Sớm Chủ Động")
-4. "key_defense": specific key level or exit condition in Vietnamese (e.g. "Cắt sớm nếu nến 1H đóng dưới 176.5" or "Chốt lời nếu chạm cản 185.0")
+3. "action_label": Vietnamese short action title (e.g. "Tiếp Tục Gồng", "Chuẩn Bị SoftBE 0.45R", "Theo Dõi Time-Stop 24h", "Cảnh Báo Đảo Chiều")
+4. "key_defense": specific key level or exit condition in Vietnamese (mention SL / SoftBE target or 24h Time-Stop when relevant)
 5. "rationale": concise 1-2 sentence Vietnamese technical & risk rationale
 
-Also provide "portfolio_risk_verdict": 2-sentence Vietnamese executive summary evaluating total margin safety, leverage risk, and portfolio recommendations.
+Also provide "portfolio_risk_verdict": 2-sentence Vietnamese executive summary evaluating BE coverage, Time-Stop aging, margin safety, and recommendations.
 
 Respond ONLY with a valid JSON object matching this schema:
 {{
@@ -1138,7 +1674,13 @@ Respond ONLY with a valid JSON object matching this schema:
 
                 pnl_emoji = "🟢" if pa["unpnl"] >= 0 else "🔴"
                 pnl_sign = "+" if pa["unpnl"] >= 0 else ""
-                be_tag = "🔥 <i>[KÈO BẤT TỬ]</i>" if pa["roe_pct"] >= 15.0 else ""
+                be_tag = "🛡️ <i>[ĐÃ KHÓA BE]</i>" if pa.get("is_be_locked") else ""
+                r_tag = f"{pa['current_r']:+.2f}R" if pa.get("current_r") is not None else "N/A"
+                age_tag = (
+                    f" | ⏱️ Tuổi: <code>{pa['age_hours']:.1f}h/24h</code> (còn <code>{pa['time_stop_remaining_h']:.1f}h</code>)"
+                    if pa.get("age_hours") is not None and pa.get("time_stop_remaining_h") is not None
+                    else ""
+                )
 
                 clean_rat = rationale.replace("<", "&lt;").replace(">", "&gt;")
                 clean_def = key_defense.replace("<", "&lt;").replace(">", "&gt;")
@@ -1146,7 +1688,7 @@ Respond ONLY with a valid JSON object matching this schema:
                 lines.append(
                     f"• <b>{sym}</b> | <code>{pa['side']} {pa['leverage']}x</code> {be_tag}\n"
                     f"  Entry: <code>{pa['entry_price']}</code> ➔ Mark: <code>{pa['mark_price']}</code>\n"
-                    f"  PnL: {pnl_emoji} <b>{pnl_sign}{pa['unpnl']:.2f} USDT ({pnl_sign}{pa['roe_pct']:.1f}% ROE)</b>\n"
+                    f"  PnL: {pnl_emoji} <b>{pnl_sign}{pa['unpnl']:.2f} USDT ({pnl_sign}{pa['roe_pct']:.1f}% ROE | {r_tag})</b>{age_tag}\n"
                     f"  Trạng thái: {health_badge}\n"
                     f"  🎯 Khuyến nghị: <b>{action_label}</b>\n"
                     f"  🔍 Luận điểm: <i>{clean_rat}</i>\n"
@@ -1154,7 +1696,7 @@ Respond ONLY with a valid JSON object matching this schema:
                 )
 
                 short_sym = sym.replace("USDT", "")
-                if pa["roe_pct"] >= 10.0:
+                if not pa.get("is_be_locked") and pa.get("current_r") is not None and pa["current_r"] >= 0.40:
                     action_buttons.append({"text": f"🛡️ Khóa BE {short_sym}", "callback_data": f"act_be_{sym}"})
                 action_buttons.append({"text": f"⚡ Đóng {short_sym}", "callback_data": f"act_cls_{sym}"})
 
@@ -1332,193 +1874,277 @@ Respond ONLY with a valid JSON object matching this schema:
             await self.send_message(chat_id, f"❌ <i>Lỗi kiểm tra PnL: {e}</i>", reply_to_message_id=reply_to_id)
 
     async def _cmd_jarvis_scan(self, chat_id: int, reply_to_id: Optional[int] = None) -> None:
-        """Jarvis Radar quét đa hợp lưu 85%+ trên Top Coin bằng Google Gemini 3.5 Flash."""
+        """Jarvis Radar quét toàn bộ rổ CORE_27 bằng Quantum Engine v2.9.8 (Hybrid RS Pullback + Donchian20 4H) & Gemini AI."""
+        watch_raw = getattr(getattr(self.config, "ai", None), "watchlist", None) or []
+        try:
+            from services.gemini_autonomous_trader import DEFAULT_WATCHLIST, GeminiAutonomousTrader
+        except Exception:
+            DEFAULT_WATCHLIST = []
+            GeminiAutonomousTrader = None
+
+        scan_targets = [str(s).upper() for s in (watch_raw or DEFAULT_WATCHLIST) if str(s).strip()]
+        if "BTCUSDT" not in scan_targets:
+            scan_targets.insert(0, "BTCUSDT")
+
         await self.send_message(
             chat_id,
-            "🎯 <i>Jarvis đang kích hoạt Radar Lượng Tử Mark 85, quét dữ liệu 15 cặp Top Binance Futures và triệu tập Gemini AI thẩm định kèo tiềm năng...</i>",
-            reply_to_message_id=reply_to_id
+            f"🎯 <i>Jarvis đang kích hoạt Radar v2.9.8: quét {len(scan_targets)} cặp CORE_27 "
+            f"(BTC 4H Regime + RS Rank + Hybrid Limit Pullback + Donchian20 4H)...</i>",
+            reply_to_message_id=reply_to_id,
         )
 
         try:
             from exchange.binance_client import BinanceFuturesClient
-            from services.quantum_ai_engine import QuantumAIEngine
-            from services.market_sentiment_news_guardian import MarketSentimentNewsGuardian
+            from services.quantum_ai_engine import (
+                QuantumAIEngine,
+                apply_cross_sectional_breadth,
+                apply_cross_sectional_rs_ranks,
+                fetch_funding_history_zscore,
+                fetch_funding_rates_map,
+            )
 
             client = BinanceFuturesClient(self.config)
             engine = QuantumAIEngine(config=self.config, binance_client=client)
+            all_snapshots: List[Dict[str, Any]] = []
+            btc_snap: Optional[Dict[str, Any]] = None
 
-            scan_targets = [
-                "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT",
-                "SUIUSDT", "NEARUSDT", "AVAXUSDT", "PEPEUSDT", "BNBUSDT",
-                "LINKUSDT", "ADAUSDT", "APTUSDT", "FETUSDT", "TIAUSDT"
-            ]
-
-            tech_candidates = []
-            for sym in scan_targets:
+            if GeminiAutonomousTrader is not None:
+                trader = GeminiAutonomousTrader(config=self.config, binance_client=client)
+                funding_map: Dict[str, float] = {}
                 try:
-                    a = await engine.get_market_kline_analysis(sym)
-                    if not a:
-                        continue
-                    rsi = a.get("rsi", 50.0)
-                    div = a.get("divergence", {})
-                    has_bull = div.get("bullish_divergence", False)
-                    has_bear = div.get("bearish_divergence", False)
-                    trend_4h = a.get("trend_4h", "CHOPPY")
-
-                    interest = 0
-                    if rsi < 35 or has_bull:
-                        interest += 40
-                    elif rsi > 65 or has_bear:
-                        interest += 40
-                    if trend_4h in ("BULLISH", "BEARISH"):
-                        interest += 20
-                    if has_bull or has_bear:
-                        interest += 30
-
-                    tech_candidates.append({
-                        "symbol": sym,
-                        "price": a.get("current_price", 0.0),
-                        "rsi": round(rsi, 1),
-                        "trend_4h": trend_4h,
-                        "support": a.get("support_1h"),
-                        "resistance": a.get("resistance_1h"),
-                        "has_bull_div": has_bull,
-                        "has_bear_div": has_bear,
-                        "interest_score": interest,
-                    })
+                    funding_map = await fetch_funding_rates_map(client)
                 except Exception:
                     pass
 
+                sem = asyncio.Semaphore(6)
+
+                async def _fetch_snap(sym: str) -> Optional[Dict[str, Any]]:
+                    async with sem:
+                        snap = await trader.get_market_snapshot(sym)
+                        if snap and sym in funding_map:
+                            snap["funding_rate"] = funding_map[sym]
+                        return snap
+
+                snaps_res = await asyncio.gather(*[_fetch_snap(s) for s in scan_targets], return_exceptions=True)
+                for item in snaps_res:
+                    if isinstance(item, dict):
+                        all_snapshots.append(item)
+                        if str(item.get("symbol", "")).upper() == "BTCUSDT":
+                            btc_snap = item
+
+                if all_snapshots:
+                    apply_cross_sectional_rs_ranks(all_snapshots)
+                    apply_cross_sectional_breadth(all_snapshots)
+
+                btc_trend_4h = btc_snap.get("trend_4h") if btc_snap else "CHOPPY"
+                for snap in all_snapshots:
+                    snap["btc_trend_4h"] = btc_trend_4h
+                    if btc_snap and btc_snap.get("close_1d") and btc_snap.get("ema_1d_200"):
+                        snap["btc_close_1d"] = btc_snap["close_1d"]
+                        snap["btc_ema_1d_200"] = btc_snap["ema_1d_200"]
+                    if btc_snap and btc_snap.get("ema_1d_50"):
+                        snap["btc_ema_1d_50"] = btc_snap["ema_1d_50"]
+                    if snap.get("funding_rate") is not None and snap.get("funding_z") is None:
+                        rs14 = snap.get("rs_rank_14d")
+                        if rs14 is not None and (float(rs14) >= 0.65 or float(rs14) <= 0.35):
+                            try:
+                                snap["funding_z"] = await fetch_funding_history_zscore(
+                                    client, snap["symbol"], snap["funding_rate"]
+                                )
+                            except Exception:
+                                pass
+
+            quant_setups: List[Dict[str, Any]] = []
+            use_donchian = bool(getattr(getattr(self.config, "execution", None), "donchian_breakout_enabled", False))
+            for snap in all_snapshots:
+                try:
+                    q = engine.evaluate_hybrid_limit_pullback(snap)
+                    if not (q and q.get("has_setup")) and use_donchian:
+                        q = engine.evaluate_donchian_breakout(snap)
+                    if not (q and q.get("has_setup")):
+                        q = engine.evaluate_admin_archetypes(snap)
+                    if q and q.get("has_setup"):
+                        q["rs_rank_14d"] = snap.get("rs_rank_14d")
+                        q["adx_4h"] = snap.get("adx_4h")
+                        q["trend_4h"] = snap.get("trend_4h")
+                        quant_setups.append(q)
+                except Exception:
+                    pass
+
+            quant_setups.sort(key=lambda x: float(x.get("confidence", 0)), reverse=True)
+
             await client.close()
 
-            tech_candidates.sort(key=lambda x: x["interest_score"], reverse=True)
-            top_candidates = tech_candidates[:5]
+            # Read latest autonomous daemon scan cache for reference
+            cached_setups: List[Dict[str, Any]] = []
+            cached_scan_time = ""
+            try:
+                cache_file = self._resolve_ai_scan_cache_path()
+                if cache_file and os.path.exists(cache_file):
+                    with open(cache_file, "r", encoding="utf-8") as fc:
+                        c_data = json.load(fc)
+                        cached_setups = c_data.get("setups", []) or []
+                        cached_scan_time = str(c_data.get("scan_time") or "")
+            except Exception:
+                pass
 
-            guardian = MarketSentimentNewsGuardian(config=self.config)
-            headlines = await guardian.fetch_macro_crypto_headlines()
-            await guardian.close()
+            alt_snaps = [s for s in all_snapshots if str(s.get("symbol", "")).upper() != "BTCUSDT"]
+            leaders = sorted(
+                [s for s in alt_snaps if s.get("rs_rank_14d") is not None],
+                key=lambda x: float(x["rs_rank_14d"]),
+                reverse=True,
+            )[:3]
+            laggards = sorted(
+                [s for s in alt_snaps if s.get("rs_rank_14d") is not None],
+                key=lambda x: float(x["rs_rank_14d"]),
+            )[:3]
+
+            btc_p = float(btc_snap.get("current_price", 0.0)) if btc_snap else 0.0
+            btc_chg = float(btc_snap.get("change_24h_pct", 0.0)) if btc_snap else 0.0
+            btc_t4h = str(btc_snap.get("trend_4h", "CHOPPY")).upper() if btc_snap else "CHOPPY"
+            btc_adx = float(btc_snap.get("adx_4h", 0.0) or 0.0) if btc_snap else 0.0
+            bull_br = float(alt_snaps[0].get("breadth_bull_4h", 0.0) or 0.0) * 100.0 if alt_snaps else 0.0
+            bear_br = float(alt_snaps[0].get("breadth_bear_4h", 0.0) or 0.0) * 100.0 if alt_snaps else 0.0
+
+            regime_desc = (
+                "🟢 <b>BULLISH (Ưu tiên LONG Top 30% RS)</b>"
+                if btc_t4h == "BULLISH"
+                else (
+                    "🔴 <b>BEARISH (Ưu tiên SHORT Bottom 30% RS)</b>"
+                    if btc_t4h == "BEARISH"
+                    else "🟡 <b>CHOPPY (Khóa vào lệnh để tránh quét 2 đầu)</b>"
+                )
+            )
 
             now_vn = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7)))
             time_str = now_vn.strftime("%H:%M:%S %d/%m/%Y")
 
-            prompt = f"""You are the Lead Quantitative Strategist for an elite Binance USD-M Futures desk.
-Analyze these top confluence candidates alongside real-time news headlines:
-- Headlines: {json.dumps(headlines[:8], ensure_ascii=False)}
-- Candidates: {json.dumps(top_candidates, ensure_ascii=False)}
-
-Identify ONLY high-probability, institutional-grade trade setups (Winrate >= 75%, R:R >= 2.0).
-For each valid setup, specify:
-1. "symbol": coin symbol
-2. "side": "LONG" or "SHORT"
-3. "confidence": integer 75 to 95
-4. "risk_reward": string like "2.4:1"
-5. "entry_zone": price range (e.g. "178.50 - 179.20")
-6. "stop_loss": tight SL price preserving capital
-7. "take_profit_1": target price (35% volume)
-8. "take_profit_2": target price (35% volume)
-9. "take_profit_3": target price (30% volume)
-10. "thesis": 1-2 sentence Vietnamese rationale combining technicals and catalysts.
-
-If a candidate has no clear edge, skip it.
-Provide "radar_summary": 1-sentence Vietnamese market posture.
-
-Respond ONLY with valid JSON:
-{{
-  "radar_summary": "string",
-  "setups": [
-    {{
-      "symbol": "string",
-      "side": "LONG" | "SHORT",
-      "confidence": 85,
-      "risk_reward": "2.5:1",
-      "entry_zone": "string",
-      "stop_loss": "string",
-      "take_profit_1": "string",
-      "take_profit_2": "string",
-      "take_profit_3": "string",
-      "thesis": "string"
-    }}
-  ]
-}}"""
-
-            ai_res = await self._query_gemini_ai(prompt, json_mode=True, timeout_sec=14.0)
+            halt_banner = ""
+            try:
+                from risk.market_regime_shield import global_market_regime_shield
+                is_halt_now, halt_msg_now = global_market_regime_shield.is_volatility_halt_active()
+                if is_halt_now:
+                    short_hm = str(halt_msg_now or "VOLATILITY_HALT")[:120].replace("<", "&lt;").replace(">", "&gt;")
+                    halt_banner = f"⛔ <b>BOT TỰ ĐỘNG ĐANG TẠM KHÓA VÀO LỆNH:</b> <i>{short_hm}</i>\n"
+            except Exception:
+                pass
 
             lines = [
-                "🎯 <b>[BÁO CÁO RADAR LƯỢNG TỬ: KÈO TIỀM NĂNG GEMINI AI]</b>",
+                f"🎯 <b>[RADAR LƯỢNG TỬ v2.9.8 — CORE_{len(alt_snaps) or len(scan_targets)}]</b>",
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
-                f"<i>⏱️ Thời điểm: {time_str} | Động cơ: Gemini 3.5 Flash | Quét 15 Cặp Top Binance</i>\n"
+                f"<i>⏱️ Thời điểm: {time_str} | Động cơ: Hybrid Pullback + Donchian20 4H</i>\n",
             ]
+            if halt_banner:
+                lines.append(halt_banner)
+            lines.extend([
+                "🧭 <b>KHIÊN VĨ MÔ BTC 4H &amp; ĐỘ RỘNG THỊ TRƯỜNG:</b>",
+                f"• BTC: <code>${btc_p:,.2f}</code> ({btc_chg:+.2f}% / 24h) | ADX 4H: <code>{btc_adx:.1f}</code>",
+                f"• Chế độ 4H: {regime_desc}",
+                f"• Breadth CORE_27: 🟢 Bull <b>{bull_br:.0f}%</b> | 🔴 Bear <b>{bear_br:.0f}%</b>\n",
+            ])
 
-            setups = []
-            radar_summary = ""
-            if isinstance(ai_res, dict):
-                setups = ai_res.get("setups", [])
-                radar_summary = ai_res.get("radar_summary", "")
+            keyboard_rows: List[List[Dict[str, str]]] = []
+            exec_cfg = getattr(self.config, "execution", None)
+            soft_be_r = float(getattr(exec_cfg, "soft_be_r_multiple", 0.45) or 0.45)
 
-            keyboard_rows = []
-
-            if setups:
-                lines.append(f"🔥 <b>TOP SETUP ĐẠT CHUẨN XÁC SUẤT CAO (WINRATE 80%+):</b>\n")
+            if quant_setups:
+                lines.append(f"🔥 <b>ĐÃ PHÁT HIỆN {len(quant_setups)} KÈO ĐẠT CHUẨN MAKER GTX:</b>\n")
                 debate_btns = []
-                for idx, s in enumerate(setups[:3], 1):
-                    sym = s.get("symbol", "")
-                    side = s.get("side", "LONG").upper()
-                    conf = s.get("confidence", 80)
-                    rr = s.get("risk_reward", "2.2:1")
-                    entry = s.get("entry_zone", "")
-                    sl = s.get("stop_loss", "")
-                    tp1 = s.get("take_profit_1", "")
-                    tp2 = s.get("take_profit_2", "")
-                    tp3 = s.get("take_profit_3", "")
-                    thesis = s.get("thesis", "").replace("<", "&lt;").replace(">", "&gt;")
-
+                for idx, s in enumerate(quant_setups[:3], 1):
+                    sym = str(s.get("symbol", "")).upper()
+                    side = str(s.get("direction", "LONG")).upper()
+                    conf = s.get("confidence", 88)
+                    rr = s.get("estimated_rr", 2.8)
+                    entry = float(s.get("entry_price") or 0.0)
+                    sl = float(s.get("stop_loss") or 0.0)
+                    tp1 = float(s.get("take_profit_1") or 0.0)
+                    tp2 = float(s.get("take_profit_2") or 0.0)
+                    tp3 = float(s.get("take_profit_3") or 0.0)
+                    sl_dist = abs(entry - sl)
+                    soft_be_px = (entry + sl_dist * soft_be_r) if side == "LONG" else (entry - sl_dist * soft_be_r)
+                    arch = str(s.get("archetype", "HYBRID_EMA_LIMIT_PULLBACK"))
+                    rs_pct = f"{float(s['rs_rank_14d']) * 100:.0f}%" if s.get("rs_rank_14d") is not None else "N/A"
+                    adx_v = f"{float(s['adx_4h']):.1f}" if s.get("adx_4h") is not None else "N/A"
+                    rat = str(s.get("rationale", "")).replace("<", "&lt;").replace(">", "&gt;")
                     side_emoji = "🟢" if side == "LONG" else "🔴"
 
                     lines.append(
-                        f"<b>{idx}. {sym}</b> | {side_emoji} <b>{side} (R:R {rr})</b>\n"
-                        f"• Độ tự tin AI: <b>{conf}%</b> (Chuẩn Ferrari)\n"
-                        f"• Vùng Entry: <code>{entry}</code>\n"
-                        f"• Cắt lỗ (SL): <code>{sl}</code> (Bảo toàn 98% vốn)\n"
-                        f"• Chốt lời: TP1: <code>{tp1}</code> (35%) | TP2: <code>{tp2}</code> (35%) | TP3: <code>{tp3}</code> (30%)\n"
-                        f"• Luận điểm: <i>{thesis}</i>\n"
+                        f"<b>{idx}. {sym}</b> | {side_emoji} <b>{side} (Conf {conf}% | R:R {rr}x)</b>\n"
+                        f"• Động cơ: <code>{arch}</code> | RS14: <code>{rs_pct}</code> | ADX4H: <code>{adx_v}</code>\n"
+                        f"• Entry Maker GTX: <code>{self._fmt_px(entry)}</code> | SL (1R): <code>{self._fmt_px(sl)}</code>\n"
+                        f"• Mốc SoftBE (+{soft_be_r:.2f}R): <code>{self._fmt_px(soft_be_px)}</code>\n"
+                        f"• Chốt 35/35/30: TP1 <code>{self._fmt_px(tp1)}</code> | TP2 <code>{self._fmt_px(tp2)}</code> | TP3 <code>{self._fmt_px(tp3)}</code>\n"
+                        f"• Luận điểm: <i>{rat}</i>\n"
                     )
                     short_c = sym.replace("USDT", "")
-                    debate_btns.append({"text": f"🏛️ Thẩm Định {short_c}", "callback_data": f"deb_{short_c}"})
-
+                    debate_btns.append({"text": f"🏛️ Soi {short_c}", "callback_data": f"deb_{short_c}"})
                 if debate_btns:
-                    keyboard_rows.append(debate_btns[:2])
-                    if len(debate_btns) > 2:
-                        keyboard_rows.append(debate_btns[2:4])
+                    keyboard_rows.append(debate_btns[:3])
             else:
-                gemini_radar_insight = ""
-                try:
-                    cands_brief = [f"{c['symbol']} (Giá {c['price']}, RSI 1H: {c['rsi']}, Xu hướng 4H: {c['trend_4h']})" for c in top_candidates[:3]]
-                    scan_prompt = (
-                        f"You are Jarvis AI Lead Quantitative Strategist for an elite Binance Futures desk.\n"
-                        f"The 15-pair scan found 0 high-probability setups meeting our strict 80% Winrate / 2.0+ R:R threshold.\n"
-                        f"Top 3 coin metrics: {', '.join(cands_brief)}.\n"
-                        f"BTC Price: ${btc_p:,.2f}.\n"
-                        f"Provide a sharp, 2-sentence Vietnamese institutional assessment explaining why the market is currently indecisive/ranging, where key price action or liquidity is trapping retail traders, and why disciplined capital preservation is superior right now. Strictly 2 Vietnamese sentences. No greetings."
+                lines.append("⏳ <b>CHƯA CÓ KÈO NÀO VƯỢT QUA BỘ LỌC 5 TẦNG TẠI THỜI ĐIỂM NÀY (0 SETUPS).</b>")
+                if cached_setups:
+                    c_brief = ", ".join(
+                        f"{cs.get('symbol')} ({cs.get('direction')})" for cs in cached_setups[:3]
                     )
-                    raw_insight = await self._query_gemini_ai(scan_prompt, timeout_sec=8.0)
-                    if raw_insight and isinstance(raw_insight, str):
-                        gemini_radar_insight = raw_insight.strip().replace("<", "&lt;").replace(">", "&gt;")
-                except Exception:
-                    pass
+                    lines.append(f"• <i>Cache phiên quét gần nhất ({cached_scan_time or 'vừa xong'}): {c_brief}</i>")
+                lines.append("")
 
-                if not gemini_radar_insight or len(gemini_radar_insight) < 10:
-                    gemini_radar_insight = "Các cặp nến đang giằng co biên độ hẹp quanh hỗ trợ/kháng cự then chốt, chưa xuất hiện dòng tiền xác nhận. Hệ thống kiên nhẫn bảo toàn vốn theo kỷ luật Zero-Liquidation!"
+            if leaders:
+                lines.append("🚀 <b>TOP 3 RS LEADERS (CANH LONG KHI BTC BULLISH):</b>")
+                for c in leaders:
+                    rs_p = float(c.get("rs_rank_14d", 0.0)) * 100.0
+                    lines.append(
+                        f"• <b>{c['symbol']}</b>: <code>{self._fmt_px(float(c.get('current_price', 0)))}</code> "
+                        f"| RS14: <b>{rs_p:.0f}%</b> | ADX4H: <code>{float(c.get('adx_4h', 0)):.1f}</code> "
+                        f"| 4H: <code>{c.get('trend_4h')}</code> | RSI1H: <code>{c.get('rsi_14')}</code>"
+                    )
+                lines.append("")
 
-                lines.append(f"⚖️ <b>HỘI ĐỒNG AI THẨM ĐỊNH THỊ TRƯỜNG:</b>\n💡 <i>{gemini_radar_insight}</i>\n")
-                lines.append("📊 <b>CÁC CẶP TIỀN ĐANG ĐƯỢC RÀ SOÁT CHẶT:</b>")
-                for c in top_candidates[:3]:
-                    lines.append(f"• <b>{c['symbol']}</b>: Giá <code>{c['price']}</code> | RSI 1H: <b>{c['rsi']}</b> | Xu hướng 4H: <code>{c['trend_4h']}</code>")
+            if laggards:
+                lines.append("🩸 <b>TOP 3 RS LAGGARDS (CANH SHORT KHI BTC BEARISH):</b>")
+                for c in laggards:
+                    rs_p = float(c.get("rs_rank_14d", 0.0)) * 100.0
+                    lines.append(
+                        f"• <b>{c['symbol']}</b>: <code>{self._fmt_px(float(c.get('current_price', 0)))}</code> "
+                        f"| RS14: <b>{rs_p:.0f}%</b> | ADX4H: <code>{float(c.get('adx_4h', 0)):.1f}</code> "
+                        f"| 4H: <code>{c.get('trend_4h')}</code> | RSI1H: <code>{c.get('rsi_14')}</code>"
+                    )
+                lines.append("")
 
-            if radar_summary:
-                lines.append(f"\n💡 <b>Định hướng thị trường:</b> <i>{radar_summary.replace('<', '&lt;').replace('>', '&gt;')}</i>")
+            # Concise Gemini assessment matching CORE_27 reality
+            gemini_radar_insight = ""
+            try:
+                guardian = self._get_news_guardian()
+                headlines = await guardian.fetch_macro_crypto_headlines()
+                lead_brief = [f"{c['symbol']} (RS14={float(c.get('rs_rank_14d',0))*100:.0f}%, 4H={c.get('trend_4h')}, ADX={c.get('adx_4h')})" for c in leaders]
+                lag_brief = [f"{c['symbol']} (RS14={float(c.get('rs_rank_14d',0))*100:.0f}%, 4H={c.get('trend_4h')}, ADX={c.get('adx_4h')})" for c in laggards]
+                ai_prompt = (
+                    f"You are Jarvis Lead Quant for Binance Futures running CORE_27 Hybrid RS Pullback + Donchian20 4H + SoftBE 0.45R + TimeStop 24h.\n"
+                    f"BTC 4H Regime: {btc_t4h} (${btc_p:,.2f}, {btc_chg:+.2f}%, ADX4H={btc_adx:.1f}) | Breadth Bull={bull_br:.0f}%, Bear={bear_br:.0f}%.\n"
+                    f"Quant setups passed 5-layer filter: {len(quant_setups)}.\n"
+                    f"RS Leaders: {', '.join(lead_brief)}. RS Laggards: {', '.join(lag_brief)}.\n"
+                    f"Headlines: {json.dumps(headlines[:5], ensure_ascii=False)}.\n"
+                    f"Write strictly 2 sharp Vietnamese sentences advising Ngài Leon on current BTC 4H regime, which side (LONG Leaders vs SHORT Laggards or WAIT) matches our rule, and why discipline matters. No greetings."
+                )
+                raw_insight = await self._query_gemini_ai(ai_prompt, timeout_sec=8.0)
+                if raw_insight and isinstance(raw_insight, str):
+                    gemini_radar_insight = raw_insight.strip().replace("<", "&lt;").replace(">", "&gt;")
+            except Exception:
+                pass
 
+            if not gemini_radar_insight or len(gemini_radar_insight) < 10:
+                gemini_radar_insight = (
+                    f"BTC khung 4H đang ở trạng thái {btc_t4h} (Breadth Bull {bull_br:.0f}% / Bear {bear_br:.0f}%). "
+                    "Hệ thống chỉ đặt Maker Limit GTX khi đúng chế độ BTC 4H và lọt Top/Bottom 30% RS theo kỷ luật v2.9.8."
+                )
+
+            lines.append(f"⚖️ <b>NHẬN ĐỊNH HỘI ĐỒNG AI:</b>\n💡 <i>{gemini_radar_insight}</i>")
             lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-            lines.append("🤖 <i>Bot quét liên tục mỗi 15 phút, sẵn sàng kích hoạt lệnh khi hội tụ đủ 5 yếu tố!</i>")
+            scan_m = int(getattr(getattr(self.config, "ai", None), "scan_interval_minutes", 5) or 5)
+            lines.append(
+                f"🤖 <i>Quét tự động CORE_{len(alt_snaps) or len(scan_targets)} mỗi {scan_m}p &amp; đóng nến 2H UTC | "
+                f"Chỉ vào Maker GTX + SoftBE {soft_be_r:.2f}R + Time-Stop 24h!</i>"
+            )
 
             keyboard_rows.append([
                 {"text": "🔄 Quét Lại Radar", "callback_data": "nav_scan"},
@@ -1532,69 +2158,91 @@ Respond ONLY with valid JSON:
             await self.send_message(
                 chat_id,
                 "\n".join(lines),
-                reply_markup={"inline_keyboard": keyboard_rows}
+                reply_to_message_id=reply_to_id,
+                reply_markup={"inline_keyboard": keyboard_rows},
             )
         except Exception as e:
             await self.send_message(chat_id, f"❌ <i>Lỗi Jarvis Radar Scan: {e}</i>", reply_to_message_id=reply_to_id)
 
     async def _cmd_immortal(self, chat_id: int, reply_to_id: Optional[int] = None) -> None:
-        """Kiểm tra và kích hoạt bảo vệ Kèo Bất Tử (Break-Even 100% Risk-Free)."""
+        """Kiểm tra trạng thái Kèo Bất Tử THẬT trên sàn (SoftBE 0.45R + TP1 Breakeven Lock)."""
         try:
             from exchange.binance_client import BinanceFuturesClient
 
             client = BinanceFuturesClient(self.config)
             positions = await client.get_open_positions()
             algo_orders = await client.get_open_algo_orders()
+            open_orders = await client.get_open_orders()
             await client.close()
 
             if not positions:
                 await self.send_message(
                     chat_id,
-                    "🛡️ <b>GIÁP PHÒNG THỦ KÈO BẤT TỬ</b>\n"
+                    "🛡️ <b>GIÁP PHÒNG THỦ KÈO BẤT TỬ (v2.9.8)</b>\n"
                     "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                     "<i>Hiện tại không có vị thế mở nào cần bảo vệ. Toàn bộ vốn an toàn 100%.</i>",
-                    reply_markup=get_main_inline_keyboard()
+                    reply_to_message_id=reply_to_id,
+                    reply_markup=get_main_inline_keyboard(),
                 )
                 return
 
+            exec_cfg = getattr(self.config, "execution", None)
+            soft_be_r = float(getattr(exec_cfg, "soft_be_r_multiple", 0.45) or 0.45)
+            stale_h = float(getattr(exec_cfg, "stale_position_timeout_hours", 24.0) or 24.0)
+            signal_map = self._load_active_signal_map()
+
             lines = [
-                "🛡️ <b>GIÁP PHÒNG THỦ KÈO BẤT TỬ (BREAK-EVEN GUARDIAN)</b>",
+                "🛡️ <b>GIÁP PHÒNG THỦ KÈO BẤT TỬ (SOFTBE v2.9.8)</b>",
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
-                "<i>Chính sách: Lệnh có lãi >= +0.8% (+16% ROE 20x-30x) tự động dời SL về Entry.\n"
-                "Kỷ luật sắt: Tuyệt đối không để một vị thế đã có lãi biến thành vị thế thua lỗ!</i>\n"
+                f"<i>Chính sách chuẩn v2.9.8: Tự động dời SL về Entry + 0.15% ngay khi đạt <b>+{soft_be_r:.2f}R</b> "
+                f"hoặc khớp TP1 (1.60R). Đóng giải phóng slot nếu quá <b>{stale_h:.0f}h</b> chưa chạm TP1.</i>\n",
             ]
 
             for p in positions:
-                sym = p.get("symbol", "")
-                amt = float(p.get("positionAmt", 0))
-                entry_p = float(p.get("entryPrice", 0))
-                mark_p = float(p.get("markPrice", 0))
-                unpnl = float(p.get("unRealizedProfit", 0))
-                lev = int(p.get("leverage", 20))
-                margin = (abs(amt * mark_p) / lev) if lev > 0 else 1.0
-                roe_pct = (unpnl / margin * 100) if margin > 0 else 0.0
+                t = self._extract_position_telemetry(p, algo_orders, open_orders, signal_map)
+                sym = t["symbol"]
+                r_txt = f"{t['current_r']:+.2f}R" if t["current_r"] is not None else "N/A"
+                sl_txt = f"<code>{t['sl_price']}</code>" if t["sl_price"] else "⚠️ Chưa có SL"
 
-                sl_price = None
-                for o in (algo_orders or []):
-                    if str(o.get("symbol", "")).upper() == sym.upper() and "STOP" in str(o.get("orderType", "")).upper():
-                        sl_price = float(o.get("triggerPrice", 0))
-                        break
-
-                if roe_pct >= 15.0:
-                    status_text = f"🟢 <b>ĐÃ ĐẠT CHUẨN KÈO BẤT TỬ (+{roe_pct:.1f}% ROE)</b>\n  Lệnh dừng lỗ SL: <code>{sl_price}</code> (100% Risk-Free)"
-                elif roe_pct > 0:
-                    status_text = f"🟡 <b>ĐANG CÓ LÃI (+{roe_pct:.1f}% ROE)</b>\n  Đang tiến tới mốc khóa lãi bất tử (+16% ROE)"
+                if t["is_profit_locked"]:
+                    status_text = (
+                        f"🔥 <b>ĐÃ KHÓA LÃI DƯƠNG TRÊN SÀN</b> ({r_txt} | {t['roe_pct']:+.1f}% ROE)\n"
+                        f"  SL bảo vệ: {sl_txt} (Vượt Entry — Khóa chặt lợi nhuận)"
+                    )
+                elif t["is_be_locked"]:
+                    status_text = (
+                        f"🛡️ <b>ĐÃ KHÓA KÈO BẤT TỬ THẬT</b> ({r_txt} | {t['roe_pct']:+.1f}% ROE)\n"
+                        f"  SL thực tế: {sl_txt} (Đã vượt Entry <code>{t['entry_price']}</code> — 0% Rủi Ro!)"
+                    )
+                elif t["current_r"] is not None and t["current_r"] >= 0:
+                    pct = t["soft_be_progress_pct"] or 0.0
+                    trig_txt = (
+                        f"<code>{self._fmt_px(t['soft_be_trigger_px'])}</code>"
+                        if t["soft_be_trigger_px"] is not None
+                        else f"+{soft_be_r:.2f}R"
+                    )
+                    status_text = (
+                        f"🟡 <b>ĐANG TIẾN TỚI SOFT BE</b> ({r_txt} / +{soft_be_r:.2f}R — {pct:.0f}%)\n"
+                        f"  Mốc kích hoạt BE: {trig_txt} | SL hiện tại: {sl_txt}"
+                    )
                 else:
-                    status_text = f"🔴 <b>ĐANG RUNG LẮC ({roe_pct:.1f}% ROE)</b>\n  Vệ binh rủi ro Zero-Liquidation bảo vệ chặt với SL: <code>{sl_price}</code>"
+                    status_text = (
+                        f"🔴 <b>CHƯA ĐẠT NGƯỠNG BE</b> ({r_txt} | {t['roe_pct']:+.1f}% ROE)\n"
+                        f"  Giáp SL cứng đang bảo vệ: {sl_txt}"
+                    )
 
-                lines.append(f"• <b>{sym}</b>:\n  {status_text}\n")
+                if t["age_hours"] is not None and stale_h > 0:
+                    status_text += f"\n  ⏱️ Tuổi lệnh: <code>{t['age_hours']:.1f}h / {stale_h:.0f}h</code>"
+
+                lines.append(f"• <b>{sym}</b> (<code>{t['side']}</code>):\n  {status_text}\n")
 
             lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-            lines.append("🤖 <i>Jarvis giám sát đối soát lệnh mỗi giây trên server Binance.</i>")
+            lines.append("🤖 <i>Jarvis đối soát vị thế thực tế + SoftBE + Time-Stop 24h mỗi 12 giây &amp; WebSocket.</i>")
 
             await self.send_message(
                 chat_id,
                 "\n".join(lines),
+                reply_to_message_id=reply_to_id,
                 reply_markup={"inline_keyboard": [
                     [
                         {"text": "📊 Xem Lại Vị Thế", "callback_data": "nav_positions"},
@@ -1606,7 +2254,7 @@ Respond ONLY with valid JSON:
             await self.send_message(chat_id, f"❌ <i>Lỗi kiểm tra Kèo Bất Tử: {e}</i>", reply_to_message_id=reply_to_id)
 
     async def _cmd_macro(self, chat_id: int, reply_to_id: Optional[int] = None) -> None:
-        """Phân tích vĩ mô nhịp tim Bitcoin và áp suất thị trường."""
+        """Phân tích vĩ mô nhịp tim Bitcoin, Fear & Greed Index và Lịch kinh tế Mỹ sắp ra."""
         try:
             from exchange.binance_client import BinanceFuturesClient
 
@@ -1614,24 +2262,44 @@ Respond ONLY with valid JSON:
             btc_ctx = await client.get_market_trend_context("BTCUSDT")
             await client.close()
 
+            guardian = self._get_news_guardian()
+            fng, upcoming = await asyncio.gather(
+                guardian.fetch_fear_and_greed(),
+                guardian.get_upcoming_macro_events(hours_ahead=72),
+            )
+
             btc_p = btc_ctx.get("last_close", 0.0)
             btc_chg = btc_ctx.get("change_24h", 0.0)
             btc_fund = btc_ctx.get("funding_rate", 0.0)
             btc_trend = btc_ctx.get("trend_1h", "NEUTRAL")
-
             trend_emoji = "🟢" if btc_chg >= 0 else "🔴"
 
+            fng_line = ""
+            if fng is not None:
+                fng_icon = "😱" if fng.value <= 25 else ("😨" if fng.value <= 45 else ("🤑" if fng.value >= 75 else "😐"))
+                fng_line = f"• Chỉ số Fear &amp; Greed: {fng_icon} <b>{fng.value}/100 ({fng.vn_label})</b>\n"
+
+            next_ev_line = "• Tin kinh tế Mỹ 72h: <i>Chưa có sự kiện USD High/Medium sắp công bố</i>\n"
+            if upcoming:
+                ev0 = upcoming[0]
+                next_ev_line = (
+                    f"• Tin Mỹ kế tiếp: <b>{ev0.title}</b> ({ev0.impact}) — "
+                    f"<code>{ev0.to_dict()['scheduled_vn']} VN</code>\n"
+                )
+
             text = (
-                "🚨 <b>STARK MACRO RADAR - NHỊP TIM THỊ TRƯỜNG BITCOIN</b>\n"
+                "🚨 <b>STARK MACRO RADAR - VĨ MÔ BITCOIN &amp; TÂM LÝ THỊ TRƯỜNG</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"• Giá Bitcoin (BTC): <code>${btc_p:,.2f}</code>\n"
                 f"• Biến động 24h: {trend_emoji} <b>{btc_chg:+.2f}%</b>\n"
                 f"• Xu hướng 1H: <b>{btc_trend}</b>\n"
                 f"• Funding Rate BTC: <code>{btc_fund * 100:+.4f}%</code>\n"
-                "• Chế độ bảo vệ: 🟢 <b>4H Macro Trend Shield (Trực chiến)</b>\n"
-                "• Quy tắc Veto: 🟢 <b>Chặn 100% lệnh Long khi BTC Bearish Panic</b>\n"
+                f"{fng_line}"
+                f"{next_ev_line}"
+                "• Chế độ bảo vệ: 🟢 <b>4H Macro Trend Shield + Khiên Bão Tin Kinh Tế Mỹ</b>\n"
+                "• Quy tắc Veto: 🟢 <b>Chặn lệnh ngược trend BTC 4H &amp; chặn bão tin Tier-1 USD (-20p/+15p)</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                "<i>Hệ thống tự động hạ đòn bẩy và khóa cửa các coin yếu khi phát hiện giông bão.</i>"
+                "<i>Bấm '📰 Đọc Báo &amp; Điểm Tin AI' hoặc '📆 Lịch Kinh Tế Mỹ' để xem chi tiết tin tức thực tế.</i>"
             )
             await self.send_message(
                 chat_id,
@@ -1663,31 +2331,56 @@ Respond ONLY with valid JSON:
                 key_txt = "⚪ <b>Quant-Sentinel Rule Engine (0ms Fallback)</b>"
 
             risk_cfg = getattr(self.config, "risk", None)
-            bt_on = getattr(risk_cfg, "basket_trailing_enabled", True)
+            exec_cfg = getattr(self.config, "execution", None)
+            soft_be_on = bool(getattr(exec_cfg, "soft_be_enabled", True))
+            soft_be_r = float(getattr(exec_cfg, "soft_be_r_multiple", 0.45) or 0.45)
+            stale_h = float(getattr(exec_cfg, "stale_position_timeout_hours", 24.0) or 24.0)
+            vol_targ_on = bool(getattr(exec_cfg, "vol_targeting_enabled", True))
+            dd_th_on = bool(getattr(exec_cfg, "smooth_dd_throttle_enabled", True))
+            bt_on = getattr(risk_cfg, "basket_trailing_enabled", False)
             bt_trig = getattr(risk_cfg, "basket_trailing_trigger_usdt", 8.0)
             bt_pb = getattr(risk_cfg, "basket_trailing_pullback_pct", 25.0)
-            dt_on = getattr(risk_cfg, "daily_profit_target_enabled", True)
+            dt_on = getattr(risk_cfg, "daily_profit_target_enabled", False)
             dt_val = getattr(risk_cfg, "daily_profit_target_usdt", 8.0)
 
-            bt_txt = f"🟢 <b>Kích hoạt ≥ +{bt_trig}$ (Hồi {bt_pb}% chốt)</b>" if bt_on else "⚪ <b>ĐANG TẮT</b>"
-            dt_txt = f"🟢 <b>Mục tiêu +{dt_val}$/ngày</b>" if dt_on else "⚪ <b>ĐANG TẮT</b>"
+            soft_be_txt = f"🟢 <b>BẬT (@ +{soft_be_r:.2f}R → Entry+phí)</b>" if soft_be_on else "⚪ <b>TẮT (Chỉ BE sau TP1)</b>"
+            ts_txt = f"🟢 <b>BẬT (Đóng sau {stale_h:.0f}h nếu chưa TP1)</b>" if stale_h > 0 else "⚪ <b>TẮT</b>"
+            bt_txt = f"🟢 <b>Kích hoạt ≥ +{bt_trig}$ (Hồi {bt_pb}% chốt)</b>" if bt_on else "⚪ <b>TẮT (Dùng SoftBE/TimeStop)</b>"
+            dt_txt = f"🟢 <b>Mục tiêu +{dt_val}$/ngày</b>" if dt_on else "⚪ <b>TẮT (Thả chạy 35/35/30)</b>"
+
+            mode_label = "LIVE (TIỀN THẬT)" if str(mode).upper() == "LIVE" else "TESTNET (DEMO BINANCE)"
+            watch_n = len(getattr(getattr(self.config, "ai", None), "watchlist", []) or []) or 27
+            risk_base = float(getattr(risk_cfg, "risk_per_signal_pct", 2.0) or 2.0)
+            max_cap = float(getattr(exec_cfg, "max_calibrated_risk_pct", 2.5) or 2.5)
+            max_slots = int(getattr(risk_cfg, "max_active_signals", 3) or 3)
+            mm_str = str(getattr(getattr(risk_cfg, "margin_mode", "CROSSED"), "value", getattr(risk_cfg, "margin_mode", "CROSSED"))).upper()
+            sizing_txt = "Vol-Targeting + Smooth DD" if (vol_targ_on and dd_th_on) else ("Vol-Targeting" if vol_targ_on else "Fixed Risk")
+
+            halt_status_txt = "🟢 <b>Đang mở khóa (Sẵn sàng)</b>"
+            try:
+                from risk.market_regime_shield import global_market_regime_shield
+                is_h, h_rsn = global_market_regime_shield.is_volatility_halt_active()
+                if is_h:
+                    halt_status_txt = f"⛔ <b>Đang khóa:</b> <i>{str(h_rsn)[:80]}</i>"
+            except Exception:
+                pass
 
             text = (
-                "⚡ <b>TRẠNG THÁI HỆ THỐNG SIGNAL EXECUTOR v2.9.0 (JARVIS QUANTUM VPS MASTER)</b>\n"
+                "⚡ <b>TRẠNG THÁI HỆ THỐNG SIGNAL EXECUTOR v2.9.8 (HYBRID QUANT 24/7)</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"• Chế độ giao dịch: <b>{mode} (TIỀN THẬT LIVE)</b>\n"
-                f"• Ferrari Mode: <b>{ferrari_txt}</b>\n"
-                "• Bảo vệ rủi ro: 🟢 <b>Zero-Liquidation Invariant (Bất biến)</b>\n"
-                f"• Giáp Khóa Lãi Rổ: {bt_txt}\n"
-                f"• Khóa Lãi Theo Ngày: {dt_txt}\n"
-                "• Kèo Bất Tử: 🟢 <b>Kích hoạt sớm (+0.8% Gain = +16% ROE)</b>\n"
-                "• Bộ lọc vĩ mô 4H: 🟢 <b>4H Macro Trend Shield (Chặn ngược trend)</b>\n"
+                f"• Chế độ giao dịch: <b>{mode_label}</b>\n"
+                f"• Cổng vào lệnh: {halt_status_txt}\n"
+                f"• Quản trị rủi ro: 🟢 <b>{sizing_txt} {risk_base:.1f}%–{max_cap:.1f}% NAV ({mm_str}, Max {max_slots} Slots)</b>\n"
+                f"• Rổ &amp; Chiến lược: 🟢 <b>CORE_{watch_n} | Maker GTX (Hybrid RS Pullback + Donchian20 4H)</b>\n"
+                f"• Giáp SoftBE: {soft_be_txt}\n"
+                f"• Quay vòng Time-Stop: {ts_txt}\n"
+                "• Chia tầng chốt lời: 🟢 <b>35% @ 1.6R | 35% @ 2.8R | 30% @ 4.5R (BE sau TP1 + Trailing)</b>\n"
+                f"• Giáp Rổ / Mục tiêu ngày: {bt_txt} | {dt_txt}\n"
+                "• Bộ lọc vĩ mô &amp; Tin tức: 🟢 <b>BTC 4H Shield + Volatility 4.5σ + Gemini Shock Filter</b>\n"
                 f"• Trạm điều phối Gemini Pool: {key_txt}\n"
-                "• Báo cáo chủ động 24/7: 🟢 <b>Hourly Pulse & Gemini News Digest BẬT</b>\n"
-                "• Giám sát từ xa: 🟢 <b>Chế độ Read-Only An Toàn Tuyệt Đối</b>\n"
-                "• Trợ lý AI Jarvis: 🟢 <b>Trực tuyến 24/7 (Đã kết nối Ngài Leon)</b>\n"
+                "• Giám sát 24/7: 🟢 <b>WebSocket UserDataStream + Watchdog Tự Hồi Sinh</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                "<i>Hệ thống trực tiếp đối soát lệnh SL/TP trên server Binance mỗi giây.</i>"
+                "<i>Hệ thống đồng bộ realtime qua WebSocket Binance &amp; đối soát lệnh SL/TP mỗi 12 giây.</i>"
             )
             await self.send_message(
                 chat_id,
@@ -1930,50 +2623,94 @@ Respond ONLY with valid JSON:
             from services.market_sentiment_news_guardian import MarketSentimentNewsGuardian
 
             client = BinanceFuturesClient(self.config)
-            engine = QuantumAIEngine(config=self.config, binance_client=client)
-            positions = await client.get_open_positions()
-            btc_ctx = await client.get_market_trend_context("BTCUSDT")
+            try:
+                positions = await client.get_open_positions()
+            except Exception:
+                positions = []
+            try:
+                algo_orders = await client.get_open_algo_orders()
+            except Exception:
+                algo_orders = []
+            try:
+                open_orders = await client.get_open_orders()
+            except Exception:
+                open_orders = []
+            try:
+                equity = float(await client.get_account_equity() or 0.0)
+            except Exception:
+                equity = 0.0
+            try:
+                btc_ctx = await client.get_market_trend_context("BTCUSDT")
+            except Exception:
+                btc_ctx = {}
             await client.close()
 
             guardian = MarketSentimentNewsGuardian(config=self.config)
             headlines = await guardian.fetch_macro_crypto_headlines()
+            fng = await guardian.fetch_fear_and_greed()
+            upcoming_ev = await guardian.get_upcoming_macro_events(hours_ahead=72)
             await guardian.close()
 
             btc_p = btc_ctx.get("last_close", 0.0)
             btc_chg = btc_ctx.get("change_24h", 0.0)
+            btc_t4h = btc_ctx.get("trend_4h", "CHOPPY")
 
+            signal_map = self._load_active_signal_map()
             pos_summary = []
-            for p in positions:
-                amt = float(p.get("positionAmt", p.get("amount", 0)))
-                side = "SHORT" if amt < 0 else "LONG"
-                unpnl = float(p.get("unRealizedProfit", 0))
-                pos_summary.append(f"{p.get('symbol')}: {side} (uPnL: {unpnl:+.2f} USDT)")
+            for p in (positions or []):
+                t = self._extract_position_telemetry(p, algo_orders, open_orders, signal_map)
+                r_txt = f"{t['current_r']:+.2f}R" if t["current_r"] is not None else "N/A"
+                be_txt = "BE_LOCKED" if t["is_be_locked"] else f"chờ SoftBE {t['soft_be_r_target']:.2f}R"
+                age_txt = f", age={t['age_hours']:.1f}h/{t['stale_timeout_h']:.0f}h" if t["age_hours"] is not None else ""
+                pos_summary.append(
+                    f"{t['symbol']} {t['side']} {t['leverage']}x (Entry={t['entry_price']}, Mark={t['mark_price']}, "
+                    f"uPnL={t['unpnl']:+.2f} USDT / {t['roe_pct']:+.1f}% ROE, R={r_txt}, SL={t['sl_price']}, {be_txt}{age_txt})"
+                )
 
-            pos_str = ", ".join(pos_summary) if pos_summary else "Không có vị thế mở (100% tiền mặt USDT an toàn)"
-            news_str = " | ".join(headlines[:5]) if headlines else "Thanh khoản ổn định quanh các đồng coin top"
+            pos_str = " | ".join(pos_summary) if pos_summary else "Không có vị thế mở (100% tiền mặt USDT an toàn)"
+            pending_limits = self._extract_pending_limit_orders(open_orders)
+            lim_str = ", ".join(f"{lo['symbol']} {lo['side']}@{lo['price']}" for lo in pending_limits[:3]) if pending_limits else "Không có"
+            news_str = " | ".join(headlines[:8]) if headlines else "Thanh khoản ổn định quanh các đồng coin top"
+            fng_str = f"{fng.value}/100 ({fng.vn_label})" if fng else "N/A"
+            cal_str = ", ".join(
+                f"{e.title} ({e.impact}, {e.to_dict()['scheduled_vn']} VN)"
+                for e in upcoming_ev[:4]
+            ) if upcoming_ev else "Không có tin USD High/Medium trong 72h"
 
-            ferrari_state = "BẬT (x35-40)" if getattr(self.config, "ferrari_mode_enabled", False) else "TẮT (x20)"
+            exec_cfg = getattr(self.config, "execution", None)
+            soft_be_r = float(getattr(exec_cfg, "soft_be_r_multiple", 0.45) or 0.45)
+            stale_h = float(getattr(exec_cfg, "stale_position_timeout_hours", 24.0) or 24.0)
+            ferrari_state = "BẬT (x35-40)" if getattr(self.config, "ferrari_mode_enabled", False) else "TẮT (Zero-Liq <= 20x)"
             live_state = "TIỀN THẬT (LIVE)" if getattr(self.config, "live_trading_enabled", False) else "TESTNET / DEMO"
 
             now_vn = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=7)))
             now_time = now_vn.strftime("%H:%M %d/%m/%Y")
 
-            prompt = f"""You are Quantum Jarvis Mark 85, an elite institutional Quantitative Trading AI Advisor created by the team to assist "Ngài Leon" in executing Binance USD-M Futures.
-Real-Time Market & Account State:
+            prompt = f"""You are Quantum Jarvis Mark 85, an elite institutional Quantitative Trading AI Advisor created by the team to assist "Ngài Leon" on Binance USD-M Futures (v2.9.8).
+Strategy Architecture (Verified 5Y Backtest 2021-2026):
+- Universe: CORE_27 Altcoins (BTC trade disabled; BTC 4H Trend used as Macro Regime Shield).
+- Entry Engines: Hybrid 2H->4H RS Limit Pullback + Donchian20 4H Breakout via Post-Only Maker Limit GTX (TTL 10h-12h).
+- Exit Rules: 35% @ 1.6R, 35% @ 2.8R, 30% @ 4.5R | SoftBE moves SL to Entry+0.15% at +{soft_be_r:.2f}R | Time-Stop closes stale positions after {stale_h:.0f}h if TP1 not hit.
+- Risk Benchmarks: Fixed 2.5% Risk achieved 77.76% WR, 57/62 green months (91.9%), MaxDD 6.30%. Compounding MaxDD 22.45%.
+
+Real-Time Market, Newspaper & Account State:
 - Local Time: {now_time} (VN Time)
-- Bitcoin (BTC): ${btc_p:,.2f} ({btc_chg:+.2f}% 24h)
-- Current Open Positions ({len(positions)}): {pos_str}
-- Latest Breaking News: {news_str}
-- Account Mode: {live_state} | Ferrari Mode: {ferrari_state}
+- Account Equity: ${equity:,.2f} USDT ({live_state} | Leverage: {ferrari_state})
+- Bitcoin (BTC): ${btc_p:,.2f} ({btc_chg:+.2f}% 24h | BTC 4H Regime: {btc_t4h})
+- Crypto Fear & Greed Index: {fng_str}
+- Upcoming US Economic Calendar: {cal_str}
+- Current Open Positions ({len(pos_summary)}): {pos_str}
+- Pending Maker Limit Orders: {lim_str}
+- Latest Real Press & Market Headlines: {news_str}
 
 User Question from Ngài Leon:
 "{clean_q}"
 
 Instructions:
 1. Address the user respectfully as "Ngài Leon" in Vietnamese.
-2. Adopt the tone of Jarvis: highly intelligent, quantitative, loyal, disciplined, risk-conscious (Zero-Liquidation philosophy).
-3. Directly answer Ngài Leon's question using the live market data and open positions provided.
-4. Give actionable, concrete advice (prices, momentum, risk controls).
+2. Adopt the tone of Jarvis: quantitative, disciplined, aligned strictly with v2.9.8 rules (SoftBE 0.45R, Time-Stop 24h, Maker GTX, Zero-Liquidation).
+3. Directly answer Ngài Leon's question using the live market data, BTC 4H regime, and open positions telemetry provided.
+4. Give actionable, concrete advice (prices, R-progress, risk controls).
 5. Format with HTML tags: <b>, <i>, <code>. Length: 2 to 4 concise paragraphs. Do not use markdown headers (###).
 """
 
@@ -2070,9 +2807,24 @@ Instructions:
             await self._cmd_debate_menu(chat_id, msg_id)
             return
 
-        # 11. Ping / Lag / VPS
-        if any(k in lower for k in ["ping", "lag", "vps", "mạng", "telemetry"]):
+        # 11. Ping / Lag / VPS / Kiểm tra kết nối
+        if any(k in lower for k in ["ping", "lag", "vps", "mạng", "telemetry", "kiểm tra kết nối", "test kết nối"]):
             await self._cmd_ping(chat_id, msg_id)
+            return
+
+        # 11b. Đọc báo / Điểm tin / Tin riêng coin
+        if any(k in lower for k in ["đọc báo", "điểm tin", "tin tức hôm nay", "tin nóng", "tin thị trường", "tin coin", "báo chí"]):
+            matched_sym = ""
+            for coin in TOP_35_COINS:
+                if re.search(rf"\b{coin.lower()}\b", lower):
+                    matched_sym = f"{coin}USDT"
+                    break
+            await self._cmd_news(chat_id, msg_id, symbol_arg=matched_sym)
+            return
+
+        # 11c. Lịch kinh tế Mỹ (CPI, FOMC, NFP, Powell)
+        if any(k in lower for k in ["lịch kinh tế", "tin mỹ", "lịch cpi", "lịch fomc", "sắp ra tin", "calendar"]):
+            await self._cmd_calendar(chat_id, msg_id)
             return
 
         # 12. Dự báo lãi kép
@@ -2080,7 +2832,7 @@ Instructions:
             await self._cmd_forecast(chat_id, msg_id)
             return
 
-        # 13. Hội thoại thông minh tự nhiên trực tiếp qua Gemini 3.5 Flash
+        # 13. Hội thoại thông minh tự nhiên trực tiếp qua Gemini Flash
         await self._cmd_ask(chat_id, text, msg_id)
 
     # =========================================================================
@@ -2103,24 +2855,28 @@ Instructions:
             pos_cnt = len(positions)
             trend_emoji = "🟢" if btc_chg >= 0 else "🔴"
 
-            # Cào và phân tích tin tức thị trường thực tế từ Binance Announcements và CoinTelegraph RSS
-            ai_cfg = getattr(self.config, "ai_trader", None)
+            # Cào và phân tích tin tức thực tế từ 9 nguồn báo quốc tế, Binance, Telegram/X, Fear & Greed & Lịch Kinh Tế Mỹ
+            ai_cfg = getattr(self.config, "ai", None)
             gemini_key = (getattr(ai_cfg, "api_key", None) if ai_cfg else None) or os.getenv("GEMINI_API_KEY")
 
-            guardian = MarketSentimentNewsGuardian(config=self.config)
+            guardian = self._get_news_guardian()
             brief = await guardian.generate_macro_market_news_briefing(
                 btc_price=btc_p,
                 btc_change_24h=btc_chg,
                 gemini_api_key=gemini_key,
             )
-            await guardian.close()
 
             drivers = brief.get("market_drivers", [])
             headlines_preview = []
             for d in drivers[:3]:
-                clean_d = d.replace("<", "&lt;").replace(">", "&gt;")
+                clean_d = str(d).replace("<", "&lt;").replace(">", "&gt;")
                 headlines_preview.append(f"• <i>{clean_d}</i>")
-            news_block = "\n".join(headlines_preview) if headlines_preview else "• <i>Thị trường thanh khoản ổn định, dòng tiền tập trung ở Top Coin.</i>"
+            news_block = "\n".join(headlines_preview) if headlines_preview else "• <i>Thị trường thanh khoản ổn định, dòng tiền tập trung ở CORE_27.</i>"
+
+            fng = brief.get("fear_and_greed") or {}
+            fng_line = f"• Fear &amp; Greed: <b>{fng['value']}/100 ({fng.get('vn_label', '')})</b>\n" if fng.get("value") is not None else ""
+            up_evs = brief.get("upcoming_events") or []
+            ev_line = f"• Tin Mỹ sắp tới: <b>{up_evs[0]['title']}</b> ({up_evs[0]['impact']}) — <code>{up_evs[0]['scheduled_vn']} VN</code>\n" if up_evs else ""
 
             strategy = brief.get("top35_strategy", "Tuân thủ kỷ luật dừng lỗ và chốt lời từng phần.").replace("<", "&lt;").replace(">", "&gt;")
             regime = brief.get("macro_regime", "TÍCH LŨY BIÊN ĐỘ HẸP")
@@ -2130,22 +2886,23 @@ Instructions:
             text = (
                 "🌅 <b>[JARVIS PROTOCOL: BẢN TIN TÌNH BÁO BUỔI SÁNG 08:00 AM]</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                "<i>Chào buổi sáng Ngài Leon! Chúc Ngài một ngày mới giao dịch đại thắng.\n"
-                "Hệ thống định lượng báo cáo bối cảnh thị trường thực tế đầu ngày:</i>\n\n"
+                "<i>Chào buổi sáng Ngài Leon! Hệ thống đã tổng hợp báo quốc tế, lịch kinh tế Mỹ và bối cảnh Binance Futures đầu ngày:</i>\n\n"
                 f"• Giá Bitcoin (BTC): <code>${btc_p:,.2f}</code> ({trend_emoji} <b>{btc_chg:+.2f}%</b>)\n"
+                f"{fng_line}"
+                f"{ev_line}"
                 f"• Vĩ mô &amp; Xu hướng: <b>{regime}</b> (Tâm lý: <b>{score:+d}/100</b>)\n"
                 f"• Vị thế đang giữ: <b>{pos_cnt} vị thế</b> (Bảo vệ bởi SL &amp; Zero-Liq)\n"
                 f"• Nguồn phân tích: <code>{model_used}</code>\n\n"
-                "🔥 <b>ĐIỂM TIN NÓNG THỊ TRƯỜNG &amp; BINANCE:</b>\n"
+                "🔥 <b>ĐIỂM TIN NÓNG BÁO QUỐC TẾ &amp; BINANCE:</b>\n"
                 f"{news_block}\n\n"
                 "🎯 <b>KẾ HOẠCH TÁC CHIẾN HÔM NAY:</b>\n"
                 f"💡 <i>{strategy}</i>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                "💡 <i>Bấm '🎯 Jarvis Radar' để quét ngay các vùng hợp lưu tiềm năng nhất hôm nay!</i>"
+                "💡 <i>Bấm '📰 Điểm Tin Chi Tiết' hoặc '📆 Lịch Kinh Tế Mỹ' để đọc đầy đủ bài gốc!</i>"
             )
             markup = {"inline_keyboard": [
-                [{"text": "🎯 Quét Radar Sáng Nay", "callback_data": "nav_scan"}, {"text": "📊 Xem Vị Thế", "callback_data": "nav_positions"}],
-                [{"text": "📰 Điểm Tin Chi Tiết", "callback_data": "nav_news"}, {"text": "🌐 Nhịp Đập Thị Trường", "callback_data": "nav_pulse"}]
+                [{"text": "📰 Đọc Báo Chi Tiết", "callback_data": "nav_news"}, {"text": "📆 Lịch Kinh Tế Mỹ", "callback_data": "nav_calendar"}],
+                [{"text": "🎯 Quét Radar", "callback_data": "nav_scan"}, {"text": "📊 Xem Vị Thế", "callback_data": "nav_positions"}]
             ]}
             await self.broadcast(text, reply_markup=markup)
         except Exception as e:
@@ -2160,7 +2917,7 @@ Instructions:
             now_utc = datetime.datetime.now(datetime.timezone.utc)
             start_today_ms = int(datetime.datetime(now_utc.year, now_utc.month, now_utc.day, 0, 0, 0, tzinfo=datetime.timezone.utc).timestamp() * 1000)
             incomes = await client.get_income_history(start_time_ms=start_today_ms, limit=1000)
-            equity = float(await client.get_account_equity() or 92.21)
+            equity = float(await client.get_account_equity() or 0.0)
             await client.close()
 
             # Phân tách chi tiết theo từng đồng coin
@@ -2223,24 +2980,17 @@ Instructions:
             if not sorted_coins:
                 lines.append("<i>Chưa có giao dịch chốt lệnh nào trong ngày.</i>")
 
-            # Tính toán lộ trình lãi kép $300 / $500 / $1000
+            # Dự phóng thực nghiệm v2.9.8 (SoftBE 0.45R + Time-Stop 24h)
             lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-            lines.append("🚀 <b>DỰ BÁO LỘ TRÌNH CHINH PHỤC CÁC CỘT MỐC LỚN:</b>")
-            targets = [300.0, 500.0, 1000.0]
-            daily_growth_rate = 0.05  # Kịch bản cơ sở 5%/ngày
-            for tgt in targets:
-                if tgt <= equity:
-                    lines.append(f"• Mốc <b>${int(tgt)} USDT</b>: 🟢 <i>ĐÃ HOÀN THÀNH!</i>")
-                else:
-                    days = math.ceil(math.log(tgt / equity) / math.log(1 + daily_growth_rate))
-                    lines.append(f"• Mốc <b>${int(tgt)} USDT</b>: Dự kiến <b>~{days} ngày</b> (đà tăng 5%/ngày)")
-
-            lines.append("")
-            lines.append("🎯 <b>MỤC TIÊU NGÀY TIẾP THEO:</b>")
-            lines.append(f"• Target lợi nhuận: <b>+${equity * 0.05:.2f} đến +${equity * 0.075:.2f} USDT</b> (+5% - 7.5% NAV)")
-            lines.append("• Tuyệt đối bảo toàn vốn: Zero-Liquidation 24/7.")
+            lines.append("🚀 <b>BENCHMARK TĂNG TRƯỞNG v2.9.8 (SOFTBE 0.45R + TS 24H):</b>")
+            ref_eq = equity if equity > 0 else 500.0
+            m1_fixed = ref_eq * 0.306
+            y1_fixed = m1_fixed * 12.0
+            lines.append(f"• Chuẩn Fixed Risk (~+30.6%/tháng, MaxDD 6.30%, 57/62 tháng dương):")
+            lines.append(f"  ◦ Kỳ vọng TB tháng: <b>+${m1_fixed:,.2f}/tháng</b> | 1 năm (rút lãi): <b>+${y1_fixed:,.2f}</b>")
+            lines.append("• Chế độ Lãi Kép 2.5% NAV: Backtest 5Y <b>MaxDD 22.45%</b> | Zero-Liquidation 24/7.")
             lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-            lines.append("💤 <i>Ngài hãy an tâm nghỉ ngơi. Hệ thống sẽ tiếp tục canh gác thị trường suốt đêm!</i>")
+            lines.append("💤 <i>Ngài hãy an tâm nghỉ ngơi. Hệ thống sẽ tiếp tục canh gác SoftBE, Time-Stop &amp; tin khẩn suốt đêm!</i>")
 
             markup = {"inline_keyboard": [
                 [{"text": "🚀 Dự Báo Lãi Kép", "callback_data": "nav_forecast"}, {"text": "📈 Chi Tiết PnL", "callback_data": "nav_pnl"}]
@@ -2283,25 +3033,31 @@ Instructions:
 
     async def _cmd_schedule(self, chat_id: int, reply_to_id: Optional[int] = None) -> None:
         """Hiển thị thời gian biểu tác chiến và lịch trình báo cáo định kỳ 24/7 của Jarvis."""
+        watch_n = len(getattr(getattr(self.config, "ai", None), "watchlist", []) or []) or 27
+        scan_m = int(getattr(getattr(self.config, "ai", None), "scan_interval_minutes", 5) or 5)
+        exec_cfg = getattr(self.config, "execution", None)
+        soft_be_r = float(getattr(exec_cfg, "soft_be_r_multiple", 0.45) or 0.45)
+        stale_h = float(getattr(exec_cfg, "stale_position_timeout_hours", 24.0) or 24.0)
         text = (
-            "📅 <b>[LỊCH TRÌNH THEO DÕI &amp; BÁO CÁO ĐỊNH KỲ - JARVIS 24/7]</b>\n"
+            "📅 <b>[LỊCH TRÌNH TÁC CHIẾN &amp; BÁO CÁO ĐỊNH KỲ — v2.9.8 HYBRID QUANT 24/7]</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "<i>Hệ thống định lượng Lượng Tử vận hành tự động theo thời gian biểu chuẩn:</i>\n\n"
-            "⏱️ <b>1. VÒNG LẶP KIỂM SOÁT THỜI GIAN THỰC (SENTINEL):</b>\n"
-            "• <b>Mỗi 12 giây:</b> Vệ Binh Reconciliation đối chiếu vị thế sàn Binance, kích hoạt dời SL về Entry (Kèo Bất Tử) ngay khi chạm TP1 (+35% lãi), tự động đóng vị thế nếu cấu trúc nến 1H bị gãy (Early Invalidation).\n"
-            "• <b>Mỗi 5 phút:</b> Giám sát biến động Flash Volatility của BTC. Báo động ngay nếu giật &gt; 1.8%/5m.\n\n"
-            "🔭 <b>2. VÒNG LẶP QUÉT TÍN HIỆU 35 TOP COIN:</b>\n"
-            "• <b>Mỗi 15 phút:</b> AI Radar quét toàn bộ 35 đồng coin Top Binance Futures. Tính toán RSI(14), EMA20/50, ATR(14), SMC Order Block.\n"
-            "• <b>Song song mỗi 15 phút:</b> Sentinel crawl tin tức thời gian thực từ Binance CMS &amp; CoinGecko. Tự động VETO hủy lệnh nếu phát hiện tin tức FUD, hack, delist, SEC.\n\n"
+            "<i>Hệ thống định lượng vận hành tự động theo thời gian biểu chuẩn v2.9.8:</i>\n\n"
+            "⏱️ <b>1. VÒNG LẶP ĐỐI SOÁT &amp; BẢO VỆ THỜI GIAN THỰC:</b>\n"
+            f"• <b>Realtime WebSocket + 12 giây:</b> Khớp lệnh Maker GTX, kích hoạt <b>SoftBE @ +{soft_be_r:.2f}R</b> (dời SL về Entry+phí), "
+            f"BE sau TP1 (35/35/30), Trailing &amp; đóng <b>Time-Stop {stale_h:.0f}h</b> giải phóng slot.\n"
+            "• <b>Mỗi 5 phút:</b> Giám sát Flash Volatility BTC (&gt;= 4.5σ shock halt KEEP_WITH_SL).\n\n"
+            f"🔭 <b>2. VÒNG LẶP QUÉT TÍN HIỆU {watch_n} COIN (CORE_{watch_n}):</b>\n"
+            f"• <b>Nến 2H UTC &amp; check mỗi {scan_m} phút:</b> Lọc 5 tầng (BTC 4H Regime + RS Rank + ADX/EMA) vào Maker GTX cho Hybrid Pullback &amp; Donchian20 4H.\n"
+            "• <b>Song song liên tục:</b> Sentinel đọc tin nóng X (Twitter), Binance CMS &amp; RSS + chặn tin vĩ mô Mỹ (-20m/+15m).\n\n"
             "⚡ <b>3. LỊCH BÁO CÁO CHỦ ĐỘNG QUA TELEGRAM:</b>\n"
-            "• <b>Mỗi 60 phút (Đầu mỗi giờ):</b> Nhịp đập thị trường (Hourly Pulse) - Cập nhật PnL tạm tính, chi tiết từng vị thế, ROE, tình trạng bảo vệ SL/BE và Top 3 coin tiềm năng.\n"
-            "• <b>Các mốc 12:00, 16:00, 20:00:</b> Bản tin Chiến Lược &amp; Tâm Lý Thị Trường (Gemini AI News Digest) - Điểm tin vĩ mô, dòng tiền và định hướng giao dịch.\n"
-            "• <b>08:00 Sáng:</b> Bản tin Tình Báo Buổi Sáng (Morning Intel) - Tình hình thị trường phiên Á/Âu và kế hoạch tác chiến ngày mới.\n"
-            "• <b>23:00 Đêm:</b> Tổng Kết Tăng Trưởng &amp; Lãi Kép Cuối Ngày (Evening Growth Recap) - Sao kê chi tiết lãi lỗ từng coin, winrate, NAV và lộ trình $300 / $500 / $1000 USDT.\n\n"
+            "• <b>Mỗi 60 phút (Đầu mỗi giờ):</b> Nhịp đập thị trường (Hourly Pulse) - NAV, vị thế, tiến độ +R/SoftBE, đếm ngược Time-Stop &amp; Top Radar.\n"
+            "• <b>12:00, 16:00, 20:00:</b> Bản tin Chiến Lược &amp; Tâm Lý Thị Trường (Gemini AI News Digest).\n"
+            "• <b>08:00 Sáng:</b> Bản tin Tình Báo Buổi Sáng (Morning Intel).\n"
+            "• <b>23:00 Đêm:</b> Tổng Kết Tăng Trưởng &amp; Sao Kê Cuối Ngày (Evening Growth Recap).\n\n"
             "🚨 <b>4. THÔNG BÁO TỨC THỜI KHI CÓ SỰ KIỆN:</b>\n"
-            "• Vào Lệnh Mới | Chốt Lời TP1 (Khóa 35% Lãi + Kèo Bất Tử) | Ăn Trọn 3 TP | Cắt Lỗ SL | Cắt Lệnh Sớm (Early Invalidation).\n"
+            f"• Vào Lệnh Mới | <b>SoftBE +{soft_be_r:.2f}R</b> | Chốt TP1/TP2/TP3 | <b>Time-Stop {stale_h:.0f}h</b> | Cắt Lỗ SL / Early Cut.\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            "💡 <i>Ngài có thể gõ <code>/pulse</code> hoặc <code>/news</code> bất kỳ lúc nào để nhận báo cáo ngay tức thì!</i>"
+            "💡 <i>Ngài có thể gõ <code>/pulse</code>, <code>/scan</code> hoặc <code>/positions</code> bất kỳ lúc nào!</i>"
         )
         markup = {"inline_keyboard": [
             [{"text": "⚡ Nhịp Đập Thị Trường", "callback_data": "nav_pulse"}, {"text": "📰 Điểm Tin AI", "callback_data": "nav_news"}],
@@ -2319,7 +3075,7 @@ Instructions:
         positions = await client.get_open_positions()
         algo_orders = await client.get_open_algo_orders()
         open_orders = await client.get_open_orders()
-        equity = float(await client.get_account_equity() or 92.21)
+        equity = float(await client.get_account_equity() or 0.0)
         btc_ctx = await client.get_market_trend_context("BTCUSDT")
 
         now_utc = datetime.datetime.now(datetime.timezone.utc)
@@ -2352,49 +3108,45 @@ Instructions:
         btc_chg = float(btc_ctx.get("change_24h", 0.0))
         trend_emoji = "🟢" if btc_chg >= 0 else "🔴"
 
+        signal_map = self._load_active_signal_map()
+        pending_limits = self._extract_pending_limit_orders(open_orders)
         total_upnl = 0.0
         pos_lines = []
         for p in (positions or []):
-            sym = p.get("symbol", "")
-            amt = float(p.get("positionAmt", 0.0))
-            if abs(amt) < 1e-6:
+            amt_raw = float(p.get("positionAmt", p.get("contracts", p.get("amount", 0.0))))
+            if abs(amt_raw) < 1e-6:
                 continue
-            side = "LONG" if amt > 0 else "SHORT"
-            entry = float(p.get("entryPrice", 0.0))
-            mark = float(p.get("markPrice", 0.0))
-            upnl = float(p.get("unRealizedProfit", 0.0))
-            lev = int(p.get("leverage") or 20)
-            notional = abs(amt * mark)
-            margin = (notional / lev) if lev > 0 else 0.0
-            roe = (upnl / margin * 100.0) if margin > 0 else 0.0
+            t = self._extract_position_telemetry(p, algo_orders, open_orders, signal_map)
+            sym = t["symbol"]
+            side = t["side"]
+            upnl = t["unpnl"]
+            roe = t["roe_pct"]
             total_upnl += upnl
             p_emoji = "🟢" if upnl >= 0 else "🔴"
             side_badge = "🟩 LONG" if side == "LONG" else "🟥 SHORT"
 
-            sl_price = None
-            for o in (algo_orders or []):
-                if str(o.get("symbol", "")).upper() == sym.upper():
-                    if "STOP" in str(o.get("orderType", o.get("order_type", ""))).upper():
-                        sl_price = float(o.get("triggerPrice", o.get("trigger_price", 0)))
-                        break
-            if not sl_price:
-                for o in (open_orders or []):
-                    if str(o.get("symbol", "")).upper() == sym.upper():
-                        if "STOP" in str(o.get("type", o.get("order_type", ""))).upper():
-                            sl_price = float(o.get("stopPrice", o.get("price", 0)))
-                            break
-
-            sl_desc = f"🛡️ Đã cài SL: <code>{sl_price}</code>" if sl_price else "⚠️ Đang rà soát SL"
-            be_desc = " 🔥 <b>[KÈO BẤT TỬ]</b>" if roe >= 15.0 else ""
+            sl_desc = f"🛡️ Đã cài SL: <code>{t['sl_price']}</code>" if t["sl_price"] else "⚠️ Đang rà soát SL"
+            if t["is_profit_locked"]:
+                be_desc = " 🔥 <b>[KÈO BẤT TỬ + LÃI]</b>"
+            elif t["is_be_locked"]:
+                be_desc = " 🛡️ <b>[KÈO BẤT TỬ BE]</b>"
+            else:
+                be_desc = ""
             pos_lines.append(
-                f"• <b>{sym}</b> | {side_badge} {lev}x{be_desc}\n"
-                f"  Entry: <code>{entry}</code> → Mark: <code>{mark}</code>\n"
-                f"  PnL: {p_emoji} <b>{upnl:+.2f} USDT ({roe:+.1f}% ROE)</b> | Ký quỹ: <code>{margin:.2f} USDT</code>\n"
-                f"  Bảo vệ: {sl_desc}"
+                f"• <b>{sym}</b> | {side_badge} {t['leverage']}x{be_desc}\n"
+                f"  Entry: <code>{t['entry_price']}</code> → Mark: <code>{t['mark_price']}</code>\n"
+                f"  PnL: {p_emoji} <b>{upnl:+.2f} USDT ({roe:+.1f}% ROE)</b> | Ký quỹ: <code>{t['margin']:.2f} USDT</code>\n"
+                f"  Bảo vệ: {sl_desc}\n"
+                + self._format_position_r_and_ts_lines(t)
             )
 
         if not pos_lines:
             pos_lines.append("<i>Hiện tại không có vị thế mở nào. 100% vốn an toàn trong ví!</i>")
+        if pending_limits:
+            pos_lines.append(
+                "⏳ <b>Limit GTX chờ khớp:</b> "
+                + ", ".join(f"<code>{lo['symbol']}</code> {lo['side']}@{self._fmt_px(lo['price'])}" for lo in pending_limits[:3])
+            )
 
         net_emoji = "🟢" if net_today >= 0 else "🔴"
         upnl_emoji = "🟢" if total_upnl >= 0 else "🔴"
@@ -2425,10 +3177,12 @@ Instructions:
             else:
                 ai_commentary = "Biên độ giá nén hẹp trong vùng tích lũy thanh khoản trung tính. Hệ thống kiên nhẫn nắm giữ vị thế thuận xu hướng và kích hoạt Kèo Bất Tử ngay khi đạt mục tiêu."
 
-        ai_radar_summary = "35 Coin Top đang được quét chu kỳ 15 phút. Sẵn sàng kích hoạt lệnh khi hội tụ đủ 5 yếu tố."
+        watch_n = len(getattr(getattr(self.config, "ai", None), "watchlist", []) or []) or 27
+        scan_m = int(getattr(getattr(self.config, "ai", None), "scan_interval_minutes", 5) or 5)
+        ai_radar_summary = f"CORE_{watch_n} ({watch_n} Coin) quét chuẩn nến 2H UTC (check {scan_m}p), chỉ vào Maker Limit GTX."
         try:
-            cache_file = os.path.join(getattr(self.config, "data_dir", "./data"), "ai_last_scan.json")
-            if os.path.exists(cache_file):
+            cache_file = self._resolve_ai_scan_cache_path()
+            if cache_file and os.path.exists(cache_file):
                 with open(cache_file, "r", encoding="utf-8") as fc:
                     data_scan = json.load(fc)
                     setups = data_scan.get("setups", [])
@@ -2446,8 +3200,8 @@ Instructions:
             f"• Quy mô tài khoản: <b>${equity:,.2f} USDT</b>\n"
             f"• Giá Bitcoin (BTC): <code>${btc_p:,.2f}</code> ({trend_emoji} <b>{btc_chg:+.2f}% / 24h</b>)\n"
             f"• Lãi ròng đã chốt hôm nay: {net_emoji} <b>{net_today:+.2f} USDT</b> (WR: <b>{winrate:.1f}%</b> | {trades} lệnh)\n"
-            "• Vòng lặp tự động: 🟢 <i>Quét 35 Coin mỗi 15p | Bảo vệ SL/BE mỗi 12s</i>\n\n"
-            f"📊 <b>SỨC KHỎE VỊ THẾ ĐANG NẰM GIỮ ({len(pos_lines)} Vị Thế):</b>\n"
+            "• Vòng lặp tự động: 🟢 <i>Quét CORE_27 theo nến 2H UTC (check 5p) | SoftBE 0.45R + Time-Stop 24h | WebSocket + 12s</i>\n\n"
+            f"📊 <b>SỨC KHỎE VỊ THẾ ĐANG NẰM GIỮ ({len(positions or [])} Vị Thế):</b>\n"
             + "\n".join(pos_lines) + "\n\n"
             f"💰 <b>Tổng Lãi/Lỗ Tạm Tính (Unrealized):</b> {upnl_emoji} <b>{total_upnl:+.2f} USDT</b>\n"
             f"🏆 <b>NAV Tăng Trưởng Dự Tính:</b> <b>{equity + total_upnl:,.2f} USDT</b>\n\n"
@@ -2482,9 +3236,8 @@ Instructions:
             await self.send_message(chat_id, f"❌ <i>Lỗi tạo Nhịp Đập Thị Trường: {e}</i>", reply_to_message_id=reply_to_id)
 
     async def _broadcast_gemini_news_digest(self) -> None:
-        """Phát sóng Bản tin Tình báo Chiến lược & Tin tức Gemini AI định kỳ."""
+        """Phát sóng Bản tin Tình báo Chiến lược & Đọc Báo Thị Trường định kỳ."""
         try:
-            from services.market_sentiment_news_guardian import MarketSentimentNewsGuardian
             from exchange.binance_client import BinanceFuturesClient
 
             client = BinanceFuturesClient(self.config)
@@ -2497,31 +3250,36 @@ Instructions:
             ai_cfg = getattr(self.config, "ai", None)
             gemini_key = (getattr(ai_cfg, "api_key", None) if ai_cfg else None) or os.getenv("GEMINI_API_KEY")
 
-            guardian = MarketSentimentNewsGuardian(config=self.config)
+            guardian = self._get_news_guardian()
             brief = await guardian.generate_macro_market_news_briefing(
                 btc_price=btc_p,
                 btc_change_24h=btc_chg,
                 gemini_api_key=gemini_key,
             )
-            await guardian.close()
 
             markup = {"inline_keyboard": [
-                [{"text": "🎯 Quét Radar Kèo", "callback_data": "nav_scan"}, {"text": "📊 Xem Vị Thế", "callback_data": "nav_positions"}],
-                [{"text": "🚀 Dự Báo Lãi Kép", "callback_data": "nav_forecast"}, {"text": "📅 Lịch Trình", "callback_data": "nav_schedule"}]
+                [{"text": "📆 Lịch Kinh Tế Mỹ", "callback_data": "nav_calendar"}, {"text": "📊 Xem Vị Thế", "callback_data": "nav_positions"}],
+                [{"text": "🎯 Quét Radar Kèo", "callback_data": "nav_scan"}, {"text": "📅 Lịch Trình", "callback_data": "nav_schedule"}]
             ]}
-            await self.broadcast(brief["html_telegram_message"], reply_markup=markup)
+            sent = await self.broadcast(brief["html_telegram_message"], reply_markup=markup)
+            if sent > 0:
+                self._last_news_push_at = time.time()
         except Exception as e:
             logger.debug(f"Gemini news broadcast error: {e}")
 
-    async def _cmd_news(self, chat_id: int, reply_to_id: Optional[int] = None) -> None:
-        """Tổng hợp và gửi ngay Bản tin Tình báo Chiến lược & Tin tức Gemini AI."""
-        await self.send_message(
-            chat_id,
-            "📰 <i>Jarvis đang kích hoạt Sentinel &amp; Gemini AI đọc tin tức Binance &amp; thị trường toàn cầu...</i>",
-            reply_to_message_id=reply_to_id
+    async def _cmd_news(self, chat_id: int, reply_to_id: Optional[int] = None, symbol_arg: str = "") -> None:
+        """Tổng hợp và gửi ngay Bản tin Đọc Báo Thị Trường (hoặc soi riêng 1 coin với /news SOL)."""
+        sym_clean = re.sub(r"[^A-Za-z0-9]", "", symbol_arg or "").upper()
+        if sym_clean and not sym_clean.endswith(("USDT", "USDC")):
+            sym_clean = f"{sym_clean}USDT"
+
+        loading = (
+            f"📰 <i>Jarvis đang đọc báo quốc tế &amp; soi Sentinel Thiên Nga Đen riêng cho <b>{sym_clean}</b>...</i>"
+            if sym_clean
+            else "📰 <i>Jarvis đang đọc báo CoinDesk, CoinTelegraph, Decrypt, TheBlock, Macro Press, Binance &amp; Lịch Kinh Tế Mỹ...</i>"
         )
+        await self.send_message(chat_id, loading, reply_to_message_id=reply_to_id)
         try:
-            from services.market_sentiment_news_guardian import MarketSentimentNewsGuardian
             from exchange.binance_client import BinanceFuturesClient
 
             client = BinanceFuturesClient(self.config)
@@ -2534,53 +3292,191 @@ Instructions:
             ai_cfg = getattr(self.config, "ai", None)
             gemini_key = (getattr(ai_cfg, "api_key", None) if ai_cfg else None) or os.getenv("GEMINI_API_KEY")
 
-            guardian = MarketSentimentNewsGuardian(config=self.config)
-            brief = await guardian.generate_macro_market_news_briefing(
-                btc_price=btc_p,
-                btc_change_24h=btc_chg,
-                gemini_api_key=gemini_key,
-            )
-            await guardian.close()
+            guardian = self._get_news_guardian()
+            if sym_clean:
+                sent_long, sent_short, brief = await asyncio.gather(
+                    guardian.analyze_symbol_sentiment(sym_clean, "LONG"),
+                    guardian.analyze_symbol_sentiment(sym_clean, "SHORT"),
+                    guardian.generate_macro_market_news_briefing(
+                        btc_price=btc_p,
+                        btc_change_24h=btc_chg,
+                        gemini_api_key=gemini_key,
+                        symbol=sym_clean,
+                    ),
+                )
+                verdict_note = (
+                    f"\n🛡️ <b>SENTINEL RIÊNG CHO {sym_clean}:</b>\n"
+                    f"• LONG: <code>{sent_long.verdict.value}</code> ({sent_long.score:+d}) | "
+                    f"SHORT: <code>{sent_short.verdict.value}</code> ({sent_short.score:+d})\n"
+                    f"• Đánh giá: <i>{sent_long.reasons[0] if sent_long.reasons else 'Sạch tin thiên nga đen'}</i>\n"
+                )
+                msg_out = brief["html_telegram_message"] + verdict_note
+            else:
+                brief = await guardian.generate_macro_market_news_briefing(
+                    btc_price=btc_p,
+                    btc_change_24h=btc_chg,
+                    gemini_api_key=gemini_key,
+                )
+                msg_out = brief["html_telegram_message"]
 
             markup = {"inline_keyboard": [
-                [{"text": "🎯 Quét Radar Kèo", "callback_data": "nav_scan"}, {"text": "📊 Xem Vị Thế", "callback_data": "nav_positions"}],
-                [{"text": "⚡ Nhịp Đập Thị Trường", "callback_data": "nav_pulse"}, {"text": "📅 Lịch Trình", "callback_data": "nav_schedule"}]
+                [{"text": "📆 Lịch Kinh Tế Mỹ", "callback_data": "nav_calendar"}, {"text": "📊 Xem Vị Thế", "callback_data": "nav_positions"}],
+                [{"text": "⚡ Nhịp Đập Thị Trường", "callback_data": "nav_pulse"}, {"text": "🎯 Quét Radar Kèo", "callback_data": "nav_scan"}]
             ]}
             await self.send_message(
                 chat_id,
-                brief["html_telegram_message"],
+                msg_out,
                 reply_to_message_id=reply_to_id,
                 reply_markup=markup
             )
         except Exception as e:
             await self.send_message(chat_id, f"❌ <i>Lỗi lấy điểm tin AI: {e}</i>", reply_to_message_id=reply_to_id)
 
+    async def _cmd_calendar(self, chat_id: int, reply_to_id: Optional[int] = None) -> None:
+        """Hiển thị Lịch Kinh Tế Mỹ thực tế (ForexFactory USD High/Medium) & Trạng thái Khiên Bão Tin."""
+        try:
+            guardian = self._get_news_guardian()
+            events = await guardian.get_upcoming_macro_events(hours_ahead=144)
+            exec_cfg = getattr(self.config, "execution", None)
+            pre_m = int(getattr(exec_cfg, "macro_event_pre_minutes", 20) or 20)
+            post_m = int(getattr(exec_cfg, "macro_event_post_minutes", 15) or 15)
+            guard_on = bool(getattr(exec_cfg, "macro_event_guard_enabled", True))
+            ev_blocked, ev_reason, _ = await guardian.check_macro_event_blackout(
+                pre_minutes=pre_m,
+                post_minutes=post_m,
+                events_override=events,
+            )
+
+            guard_badge = (
+                f"🔴 <b>ĐANG CHẶN BÃO TIN ({ev_reason})</b>"
+                if ev_blocked
+                else (f"🟢 <b>SẴN SÀNG (-{pre_m}p / +{post_m}p quanh tin Tier-1 USD)</b>" if guard_on else "⚪ <b>ĐANG TẮT</b>")
+            )
+
+            lines = [
+                "📆 <b>[LỊCH KINH TẾ MỸ THỰC TẾ (USD HIGH &amp; MEDIUM)]</b>",
+                "━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+                f"🛡️ <b>Khiên Bão Tin Kinh Tế:</b> {guard_badge}\n",
+            ]
+
+            if not events:
+                lines.append("<i>Không có sự kiện kinh tế Mỹ mức High/Medium nào sắp công bố trong tuần này.</i>")
+            else:
+                for ev in events[:10]:
+                    d = ev.to_dict()
+                    badge = "🔴 HIGH" if ev.impact == "High" else "🟡 MED"
+                    tier_txt = " 🛡️[Tự chặn lệnh]" if ev.is_tier1 else ""
+                    m_left = ev.minutes_until
+                    if m_left is None:
+                        cd = ""
+                    elif m_left <= 0:
+                        cd = f"vừa ra {abs(m_left)}p trước"
+                    elif m_left < 60:
+                        cd = f"còn {m_left} phút"
+                    elif m_left < 1440:
+                        cd = f"còn {m_left // 60}h{m_left % 60:02d}p"
+                    else:
+                        cd = f"còn {m_left // 1440} ngày {(m_left % 1440) // 60}h"
+                    meta = []
+                    if ev.forecast:
+                        meta.append(f"Dự báo: <code>{ev.forecast}</code>")
+                    if ev.previous:
+                        meta.append(f"Kỳ trước: <code>{ev.previous}</code>")
+                    meta_str = f"\n   {' | '.join(meta)}" if meta else ""
+                    lines.append(
+                        f"• {badge}{tier_txt} <b>{ev.title}</b>\n"
+                        f"   ⏰ <code>{d['scheduled_vn']} (Giờ VN)</code> — <i>{cd}</i>{meta_str}"
+                    )
+
+            lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+            lines.append("<i>Nguồn dữ liệu trực tiếp: ForexFactory Weekly USD Calendar.</i>")
+            markup = {"inline_keyboard": [
+                [{"text": "📰 Đọc Báo & Điểm Tin AI", "callback_data": "nav_news"}, {"text": "🚨 Vĩ Mô BTC", "callback_data": "nav_macro"}],
+                [{"text": "📊 Vị Thế Đang Mở", "callback_data": "nav_positions"}],
+            ]}
+            await self.send_message(chat_id, "\n".join(lines), reply_to_message_id=reply_to_id, reply_markup=markup)
+        except Exception as e:
+            await self.send_message(chat_id, f"❌ <i>Lỗi tải lịch kinh tế Mỹ: {e}</i>", reply_to_message_id=reply_to_id)
+
+    async def _check_breaking_news_and_macro_alerts(self) -> None:
+        """
+        Kiểm tra mỗi 5 phút:
+        1. Tin khẩn mức CRITICAL (Binance Delist, Hack, Stablecoin Depeg, Exchange Halt) -> đẩy Telegram ngay!
+        2. Sự kiện kinh tế Mỹ Tier-1 High-Impact (CPI/FOMC/NFP/Powell) sắp ra trong <= 30 phút -> cảnh báo trước 1 lần!
+        """
+        try:
+            guardian = self._get_news_guardian()
+            articles = await guardian.fetch_structured_market_news(force_refresh=False)
+            # On very first run after boot, seed existing critical items so restart doesn't spam old news
+            if not self._seen_breaking_keys:
+                for a in articles:
+                    if a.severity == "CRITICAL":
+                        k = re.sub(r"[^a-z0-9]", "", a.title.lower())[:64]
+                        self._seen_breaking_keys.add(k)
+            else:
+                for a in articles:
+                    if a.severity != "CRITICAL":
+                        continue
+                    k = re.sub(r"[^a-z0-9]", "", a.title.lower())[:64]
+                    if k and k not in self._seen_breaking_keys:
+                        self._seen_breaking_keys.add(k)
+                        link_part = f" ({a.url})" if a.url and a.url.startswith("http") else ""
+                        coins_part = f" | Coin liên quan: {', '.join(a.coins)}" if a.coins else ""
+                        await self.notify_news_shield_event(
+                            "BREAKING_CRITICAL",
+                            f"[{a.source}] {a.title}{coins_part}{link_part}",
+                            cooldown_sec=3600.0,
+                        )
+
+            upcoming = await guardian.get_upcoming_macro_events(hours_ahead=2)
+            for ev in upcoming:
+                if not ev.is_tier1 or ev.minutes_until is None:
+                    continue
+                if 5 <= ev.minutes_until <= 32:
+                    ev_key = f"{ev.title}:{ev.scheduled_utc}"
+                    if ev_key not in self._alerted_macro_events:
+                        self._alerted_macro_events.add(ev_key)
+                        d = ev.to_dict()
+                        fc = f" | Dự báo: {ev.forecast}" if ev.forecast else ""
+                        await self.notify_news_shield_event(
+                            "MACRO_UPCOMING_30M",
+                            f"US {ev.title} (HIGH IMPACT) sẽ công bố lúc {d['scheduled_vn']} VN (còn ~{ev.minutes_until} phút){fc}",
+                            cooldown_sec=3600.0,
+                        )
+        except Exception as e:
+            logger.debug(f"Breaking news/macro alert check error: {e}")
+
     async def _send_startup_checkin(self) -> None:
         """Gửi thông báo chào sân & báo cáo hiện trạng ngay khi bot khởi động thành công."""
         try:
             from exchange.binance_client import BinanceFuturesClient
             client = BinanceFuturesClient(self.config)
-            equity = float(await client.get_account_equity() or 92.21)
+            equity = float(await client.get_account_equity() or 0.0)
             positions = await client.get_open_positions()
             await client.close()
 
+            watch_n = len(getattr(getattr(self.config, "ai", None), "watchlist", []) or []) or 27
+            scan_m = int(getattr(getattr(self.config, "ai", None), "scan_interval_minutes", 5) or 5)
+            exec_cfg = getattr(self.config, "execution", None)
+            soft_be_r = float(getattr(exec_cfg, "soft_be_r_multiple", 0.45) or 0.45)
+            stale_h = float(getattr(exec_cfg, "stale_position_timeout_hours", 24.0) or 24.0)
             pos_cnt = len(positions)
             text = (
-                "🦾 <b>[JARVIS ONLINE - KÍCH HOẠT HỆ THỐNG PHÒNG THỦ &amp; TÁC CHIẾN VPS MASTER v2.9.0]</b>\n"
+                "🦾 <b>[JARVIS ONLINE — HYBRID QUANT v2.9.8 TRỰC CHIẾN 24/7]</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                "<i>Chào Ngài Leon! Toàn bộ 5 Đặc Vụ AI và Vệ Binh Rủi Ro đã kết nối trực chiến 24/7 trên sàn Binance Futures.</i>\n\n"
+                "<i>Chào Ngài Leon! Hệ thống vừa kích hoạt phiên bản <b>v2.9.8</b> "
+                "(Hybrid RS Pullback + Donchian20 4H + SoftBE 0.45R + Time-Stop 24h) trên Binance Futures.</i>\n\n"
                 "💰 <b>TỔNG QUAN TÀI SẢN:</b>\n"
                 f"• Quy mô tài khoản: <b>${equity:,.2f} USDT</b>\n"
-                f"• Vị thế đang giữ: <b>{pos_cnt} vị thế</b> (Được bảo vệ bởi SL &amp; Zero-Liquidation)\n\n"
+                f"• Vị thế đang giữ: <b>{pos_cnt} vị thế</b> (Risk 2.0%–2.5% Vol-Targeting + Smooth DD Throttle)\n\n"
                 "⏱️ <b>LỊCH TRÌNH VẬN HÀNH CHỦ ĐỘNG:</b>\n"
-                "• <b>Mỗi 12 giây:</b> Vệ Binh Reconciliation đối chiếu vị thế sàn Binance &amp; dời SL Breakeven\n"
-                "• <b>Mỗi 15 phút:</b> AI Radar quét 35 Đồng Coin Top Binance Futures\n"
+                f"• <b>Realtime WebSocket + 12 giây:</b> Đối soát Binance, tự dời SL hòa vốn tại <b>SoftBE +{soft_be_r:.2f}R</b> &amp; đóng <b>Time-Stop {stale_h:.0f}h</b> nếu chưa TP1\n"
+                f"• <b>Nến 2H UTC (check {scan_m}p):</b> AI Radar quét {watch_n} Coin CORE_{watch_n} (Maker Limit GTX) + tin nóng X / Binance CMS\n"
                 "• <b>Mỗi 60 phút:</b> Báo cáo Nhịp đập thị trường (Hourly Pulse)\n"
-                "• <b>Mỗi 4 giờ (12h, 16h, 20h):</b> Bản tin Tình báo &amp; Tâm lý Tin tức (Gemini AI)\n"
-                "• <b>08:00 Sáng:</b> Bản tin Tình báo Buổi Sáng\n"
-                "• <b>23:00 Đêm:</b> Tổng kết Tăng trưởng &amp; Lãi kép Cuối ngày\n"
+                "• <b>Mỗi 4 giờ (12h, 16h, 20h):</b> Bản tin Tình báo X &amp; Tâm lý Thị trường\n"
+                "• <b>08:00 Sáng &amp; 23:00 Đêm:</b> Bản tin Sáng &amp; Tổng Kết Tăng Trưởng Cuối Ngày\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                "🛡️ <i>Ngài hoàn toàn yên tâm. Jarvis sẽ chủ động cập nhật định kỳ không để Ngài phải chờ đợi!</i>"
+                "🛡️ <i>Ngài hoàn toàn yên tâm. Jarvis sẽ chủ động cập nhật mọi sự kiện SoftBE / Time-Stop / TP &amp; SL theo thời gian thực!</i>"
             )
             markup = {"inline_keyboard": [
                 [{"text": "📊 Xem Vị Thế", "callback_data": "nav_positions"}, {"text": "⚡ Nhịp Đập Thị Trường", "callback_data": "nav_pulse"}],
@@ -2635,10 +3531,11 @@ Instructions:
                     last_pulse_hour = hour
                     await self._broadcast_hourly_market_pulse()
 
-                # 5. Flash Volatility Alert (mỗi 5 phút kiểm tra cú giật biến động > 1.8%)
+                # 5. Flash Volatility Alert + Breaking News / Tier-1 Macro Countdown (mỗi 5 phút)
                 if time.time() - last_volatility_check >= 300:
                     last_volatility_check = time.time()
                     last_btc_price = await self._check_flash_volatility(last_btc_price)
+                    await self._check_breaking_news_and_macro_alerts()
 
             except asyncio.CancelledError:
                 break
@@ -2646,68 +3543,116 @@ Instructions:
                 logger.debug(f"Scheduler tick error: {e}")
 
     async def run(self) -> None:
-        """Vòng lặp Long-Polling chính của Telegram Bot."""
+        """Vòng lặp Long-Polling chính của Telegram Bot (có tự động đăng ký lệnh & phục hồi kết nối mượt)."""
         if not self.is_configured:
             logger.warning("Dedicated Telegram Bot is not configured (missing bot_token). Standing by...")
             return
 
         self._running = True
+        self._connected = False
+        self._last_error = None
         logger.info("Dedicated Telegram Bot runner started. Polling updates...")
 
-        try:
-            session = await self.get_session()
-            async with session.get(f"https://api.telegram.org/bot{self.token}/getMe") as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    self._bot_info = data.get("result", {})
-                    bot_name = self._bot_info.get("username", "UnknownBot")
-                    logger.info(f"Connected to Telegram Bot: @{bot_name}")
-                    # Khởi động background tasks (Scheduler 24/7 cho VPS)
-                    asyncio.create_task(self._vps_autonomous_scheduler())
-                else:
-                    logger.error(f"Invalid Telegram bot token! Status: {resp.status}")
-                    return
-        except Exception as e:
-            logger.error(f"Cannot connect to Telegram Bot API: {e}")
-            return
-
-        while self._running:
+        connected_me = False
+        for attempt in range(1, 4):
+            if not self._running:
+                return
             try:
                 session = await self.get_session()
-                url = f"https://api.telegram.org/bot{self.token}/getUpdates"
-                params = {"offset": self._last_update_id + 1, "timeout": 25}
-
-                async with session.get(url, params=params) as resp:
+                async with session.get(f"https://api.telegram.org/bot{self.token}/getMe") as resp:
                     if resp.status == 200:
                         data = await resp.json()
-                        updates = data.get("result", [])
-                        for u in updates:
-                            self._last_update_id = max(self._last_update_id, u.get("update_id", 0))
-                            asyncio.create_task(self.handle_update(u))
-                    elif resp.status in (401, 404):
-                        logger.error("Invalid Telegram Bot Token! Terminating bot loop.")
+                        self._bot_info = data.get("result", {})
+                        bot_name = self._bot_info.get("username", "UnknownBot")
+                        self._connected = True
+                        self._last_poll_ok_at = time.time()
+                        self._last_error = None
+                        logger.info(f"Connected to Telegram Bot: @{bot_name}")
+                        await self.register_bot_commands()
+                        if self._scheduler_task is None or self._scheduler_task.done():
+                            self._scheduler_task = asyncio.create_task(self._vps_autonomous_scheduler())
+                        connected_me = True
                         break
-                    elif resp.status == 409:
-                        logger.warning("Telegram Bot 409 Conflict: Another instance is polling. Retrying in 5s...")
-                        await asyncio.sleep(5)
+                    elif resp.status in (401, 404):
+                        self._last_error = f"Invalid Bot Token (HTTP {resp.status})"
+                        logger.error(f"Invalid Telegram bot token! Status: {resp.status}")
+                        return
                     else:
-                        await asyncio.sleep(2)
-            except asyncio.CancelledError:
-                break
+                        self._last_error = f"getMe HTTP {resp.status}"
+                        logger.warning(f"Telegram getMe HTTP {resp.status} (attempt {attempt}/3)")
             except Exception as e:
-                logger.warning(f"Dedicated bot poll error: {e}")
-                if self._session and not self._session.closed:
-                    try:
-                        await self._session.close()
-                    except Exception:
-                        pass
-                self._session = None
-                await asyncio.sleep(3)
+                self._last_error = str(e)[:120]
+                logger.warning(f"Telegram Bot API connect attempt {attempt}/3 failed: {e}")
+            await asyncio.sleep(5 * attempt)
+        if not connected_me:
+            logger.error("Cannot connect to Telegram Bot API after retries; runner will restart.")
+            return
+
+        try:
+            while self._running:
+                try:
+                    session = await self.get_session()
+                    url = f"https://api.telegram.org/bot{self.token}/getUpdates"
+                    params = {"offset": self._last_update_id + 1, "timeout": 25}
+
+                    async with session.get(url, params=params) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            self._connected = True
+                            self._last_poll_ok_at = time.time()
+                            self._last_error = None
+                            updates = data.get("result", [])
+                            for u in updates:
+                                self._last_update_id = max(self._last_update_id, u.get("update_id", 0))
+                                self._updates_processed += 1
+                                asyncio.create_task(self.handle_update(u))
+                        elif resp.status in (401, 404):
+                            self._connected = False
+                            self._last_error = f"Invalid Token (HTTP {resp.status})"
+                            logger.error("Invalid Telegram Bot Token! Terminating bot loop.")
+                            break
+                        elif resp.status == 409:
+                            self._last_error = "409 Conflict (đang có tiến trình khác polling)"
+                            logger.warning("Telegram Bot 409 Conflict: Another instance is polling. Retrying in 8s...")
+                            await asyncio.sleep(8)
+                        else:
+                            self._last_error = f"getUpdates HTTP {resp.status}"
+                            await asyncio.sleep(2)
+                except asyncio.CancelledError:
+                    break
+                except Exception as e:
+                    self._last_error = str(e)[:120]
+                    logger.warning(f"Dedicated bot poll error: {e}")
+                    if self._session and not self._session.closed:
+                        try:
+                            await self._session.close()
+                        except Exception:
+                            pass
+                    self._session = None
+                    await asyncio.sleep(3)
+        finally:
+            self._connected = False
+            self._running = False
+            if self._scheduler_task and not self._scheduler_task.done():
+                self._scheduler_task.cancel()
+            if self._session and not self._session.closed:
+                try:
+                    await self._session.close()
+                except Exception:
+                    pass
+            self._session = None
 
     def stop(self) -> None:
         self._running = False
+        self._connected = False
+        if self._scheduler_task and not self._scheduler_task.done():
+            self._scheduler_task.cancel()
         if self._session and not self._session.closed:
-            asyncio.create_task(self._session.close())
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._session.close())
+            except RuntimeError:
+                pass
 
 
 if __name__ == "__main__":

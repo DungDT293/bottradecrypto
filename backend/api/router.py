@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import re
 import time
 from decimal import Decimal
@@ -8,10 +9,13 @@ import math
 import os
 import urllib.request
 import signal
+from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel
+
+logger = logging.getLogger("backend_api_router")
 
 from backend.api.auth_middleware import make_error_response
 from backend.events.event_bus import event_bus
@@ -109,53 +113,266 @@ def create_api_router(
         reconciler_provider=lambda: trading_svc._reconciler,
     )
     trading_svc._ai_trader = ai_trader
+    reconciler.on_position_closed_callback = ai_trader.record_position_closed
 
-    # Autonomous AI Market Scanner Background Worker
+    # 24/7 Worker Health Telemetry & Crash-Resilient Runtime State
+    worker_started_at = time.time()
+    worker_heartbeats: Dict[str, Any] = {
+        "ai_last_beat": worker_started_at,
+        "ai_last_ok": 0.0,
+        "ai_errors": 0,
+        "ai_last_error": None,
+        "recon_last_beat": worker_started_at,
+        "recon_last_ok": 0.0,
+        "recon_errors": 0,
+        "recon_last_error": None,
+        "ws_connected": False,
+        "ws_last_event_ts": 0.0,
+        "ws_last_error": None,
+    }
+    user_stream_holder: Dict[str, Any] = {"mgr": None}
+
+    # Restore persisted Volatility Halt window across restarts
+    try:
+        saved_halt_ts = db.get_runtime_state("halt_until_ts")
+        saved_halt_reason = db.get_runtime_state("halt_reason") or ""
+        if saved_halt_ts and float(saved_halt_ts) > time.time():
+            global_market_regime_shield._halt_until_ts = float(saved_halt_ts)
+            global_market_regime_shield._halt_reason = saved_halt_reason
+    except Exception:
+        pass
+
+    # Autonomous AI Market Scanner Background Worker (UTC 2H Candle-Boundary + Wake Catch-Up)
     async def run_ai_trader_worker():
         if getattr(trading_svc, "_ai_worker_started", False):
             return
         trading_svc._ai_worker_started = True
         if ai_trader.enabled and exchange_writes_enabled(config):
             trading_svc.set_engine_status(EngineStatus.RUNNING_LISTEN)
-        await asyncio.sleep(12.0)  # Initial wait for server readiness
+        await asyncio.sleep(5.0)  # Short wait for HTTP server readiness
+
+        last_2h_bar_ms = 0
+        try:
+            last_2h_bar_ms = int(db.get_runtime_state("last_2h_bar_ms") or "0")
+        except Exception:
+            last_2h_bar_ms = 0
+
+        last_scan_mono = 0.0
+        last_wall = time.time()
+        last_mono = time.monotonic()
+        first_run = True
+
         while True:
+            worker_heartbeats["ai_last_beat"] = time.time()
             try:
-                if ai_trader.enabled and exchange_writes_enabled(config) and binance_svc.has_credentials():
+                now_wall = time.time()
+                now_mono = time.monotonic()
+                wall_dt = now_wall - last_wall
+                mono_dt = now_mono - last_mono
+                clock_jumped = abs(wall_dt - mono_dt) > 10.0
+                last_wall, last_mono = now_wall, now_mono
+
+                # 2H UTC closed bar with +12s settle buffer so Binance candle data is finalized
+                current_2h_bar_ms = (max(0, int(now_wall) - 12) // 7200) * 7200 * 1000
+                interval_sec = max(180, int(getattr(ai_trader, "scan_interval_minutes", 5)) * 60)
+                should_scan = (
+                    first_run
+                    or clock_jumped
+                    or (current_2h_bar_ms > last_2h_bar_ms)
+                    or ((now_mono - last_scan_mono) >= interval_sec)
+                )
+
+                if should_scan and ai_trader.enabled and exchange_writes_enabled(config) and binance_svc.has_credentials():
                     trading_svc.set_engine_status(EngineStatus.RUNNING_LISTEN)
+                    if clock_jumped:
+                        logger.warning("[24/7 WAKE] Phat hien nhay dong ho Windows (Sleep/Wake). Dong bo lai gio Binance & Regime...")
+                        await binance_client.sync_time()
+                    try:
+                        await global_market_regime_shield.update_regime(binance_client, force=True)
+                        if getattr(global_market_regime_shield, "_halt_until_ts", 0.0) > time.time():
+                            db.set_runtime_state("halt_until_ts", str(global_market_regime_shield._halt_until_ts))
+                            db.set_runtime_state("halt_reason", str(getattr(global_market_regime_shield, "_halt_reason", "")))
+                    except Exception as e_reg:
+                        logger.warning("Failed to refresh BTC market regime: %s", e_reg)
+
                     res = await ai_trader.scan_and_auto_trade()
-                    if res.get("executed") and res["executed"].get("status") == "SUCCESS":
-                        t_info = res["executed"]
+                    first_run = False
+                    last_scan_mono = time.monotonic()
+                    worker_heartbeats["ai_last_ok"] = time.time()
+                    worker_heartbeats["ai_errors"] = 0
+                    worker_heartbeats["ai_last_error"] = None
+
+                    if current_2h_bar_ms > last_2h_bar_ms:
+                        last_2h_bar_ms = current_2h_bar_ms
+                        try:
+                            db.set_runtime_state("last_2h_bar_ms", str(last_2h_bar_ms))
+                        except Exception:
+                            pass
+
+                    executed_items = res.get("executed_list") or ([res["executed"]] if res.get("executed") else [])
+                    for t_info in executed_items:
+                        if isinstance(t_info, dict) and t_info.get("status") in ("SUCCESS", "PENDING"):
+                            act_lbl = "Khớp Lệnh" if t_info.get("status") == "SUCCESS" else "Đặt Chờ Limit GTX"
+                            alert_svc.add_alert(
+                                AlertLevel.INFO,
+                                f"AI Quant {act_lbl}: {t_info.get('symbol')}",
+                                f"🤖 AI Quant vừa {act_lbl} {t_info.get('side')} {t_info.get('quantity')} {t_info.get('symbol')} @ {t_info.get('entry_price')} (Risk {t_info.get('risk_pct', '?')}%). Lý do: {t_info.get('rationale')}",
+                                "AI_TRADER",
+                            )
+                elif not first_run and not (ai_trader.enabled and exchange_writes_enabled(config)):
+                    last_scan_mono = time.monotonic()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                worker_heartbeats["ai_errors"] += 1
+                worker_heartbeats["ai_last_error"] = str(exc)
+                logger.exception("AI Trader worker error (#%s): %s", worker_heartbeats["ai_errors"], exc)
+                if worker_heartbeats["ai_errors"] in (3, 10) or worker_heartbeats["ai_errors"] % 20 == 0:
+                    try:
                         alert_svc.add_alert(
-                            AlertLevel.INFO,
-                            "AI Quant Tự Động Khớp Lệnh",
-                            f"🤖 AI Quant vừa khớp lệnh {t_info.get('side')} {t_info.get('quantity')} {t_info.get('symbol')} @ {t_info.get('entry_price')}. Lý do: {t_info.get('rationale')}",
+                            AlertLevel.WARNING,
+                            "Cảnh báo AI Scanner Worker",
+                            f"⚠️ AI Scanner gặp lỗi liên tiếp #{worker_heartbeats['ai_errors']}: {exc}",
                             "AI_TRADER",
                         )
-            except Exception:
-                pass
-            interval = max(3, getattr(ai_trader, "scan_interval_minutes", 15))
-            await asyncio.sleep(interval * 60)
+                    except Exception:
+                        pass
+                await asyncio.sleep(min(60.0, 10.0 * min(6, worker_heartbeats["ai_errors"])))
+                continue
+
+            await asyncio.sleep(30.0)
 
     router.ai_trader_task_starter = run_ai_trader_worker
 
-    # Active Reconciliation Background Worker (Guarded against duplicate execution)
+    # Active Reconciliation Background Worker (Guarded + Heartbeat + WAL Checkpoint)
     async def run_reconciliation_worker():
         if getattr(trading_svc, "_reconciliation_started", False):
             return
         trading_svc._reconciliation_started = True
+        cycle_count = 0
         while True:
+            worker_heartbeats["recon_last_beat"] = time.time()
             try:
                 if exchange_writes_enabled(config) and binance_svc.has_credentials():
-                    from exchange.binance_client import BinanceFuturesClient
                     if BinanceFuturesClient.is_rate_limited():
                         await asyncio.sleep(5.0)
                         continue
                     await reconciler.reconcile_all()
-            except Exception:
-                pass
+                    worker_heartbeats["recon_last_ok"] = time.time()
+                    worker_heartbeats["recon_errors"] = 0
+                    worker_heartbeats["recon_last_error"] = None
+                    cycle_count += 1
+                    if cycle_count % 150 == 0:
+                        db.wal_checkpoint("PASSIVE")
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                worker_heartbeats["recon_errors"] += 1
+                worker_heartbeats["recon_last_error"] = str(exc)
+                logger.exception("Reconciliation worker error (#%s): %s", worker_heartbeats["recon_errors"], exc)
+                if worker_heartbeats["recon_errors"] in (5, 20):
+                    try:
+                        alert_svc.add_alert(
+                            AlertLevel.WARNING,
+                            "Cảnh báo Reconciliation Worker",
+                            f"⚠️ Đối chiếu lệnh Binance lỗi liên tiếp #{worker_heartbeats['recon_errors']}: {exc}",
+                            "RECONCILIATION",
+                        )
+                    except Exception:
+                        pass
             await asyncio.sleep(12.0)
 
     router.reconciliation_task_starter = run_reconciliation_worker
+
+    # Realtime Binance Futures User Data Stream (Fast Fill / SL / TP Detection)
+    async def run_user_stream_loop():
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        if not (exchange_writes_enabled(config) and binance_svc.has_credentials()):
+            return
+        try:
+            import websockets
+            from exchange.user_data_stream import UserDataStreamManager
+        except Exception as exc:
+            worker_heartbeats["ws_last_error"] = f"Import failed: {exc}"
+            return
+
+        last_recon_trigger = 0.0
+
+        async def _debounced_recon():
+            nonlocal last_recon_trigger
+            now_t = time.monotonic()
+            if now_t - last_recon_trigger >= 1.5:
+                last_recon_trigger = now_t
+                try:
+                    await reconciler.reconcile_all()
+                except Exception as exc:
+                    logger.warning("WS triggered reconcile error: %s", exc)
+
+        class _RouterUserDataSink:
+            async def on_order_trade_update(self, payload: dict) -> None:
+                worker_heartbeats["ws_last_event_ts"] = time.time()
+                worker_heartbeats["ws_connected"] = True
+                asyncio.create_task(_debounced_recon())
+
+            async def on_account_update(self, payload: dict) -> None:
+                worker_heartbeats["ws_last_event_ts"] = time.time()
+                worker_heartbeats["ws_connected"] = True
+                asyncio.create_task(_debounced_recon())
+
+            async def on_resync(self, snapshot: Any) -> None:
+                worker_heartbeats["ws_connected"] = True
+                worker_heartbeats["ws_last_event_ts"] = time.time()
+
+        mgr = UserDataStreamManager(
+            rest_client=binance_client,
+            event_sink=_RouterUserDataSink(),
+            websocket_factory=websockets.connect,
+            config=config,
+        )
+        user_stream_holder["mgr"] = mgr
+        try:
+            await mgr.run_forever()
+        except asyncio.CancelledError:
+            await mgr.stop()
+        except Exception as exc:
+            worker_heartbeats["ws_connected"] = False
+            worker_heartbeats["ws_last_error"] = str(exc)
+            logger.warning("UserDataStream terminated: %s", exc)
+
+    router.user_stream_task_starter = run_user_stream_loop
+
+    async def shutdown_cleanup():
+        mgr = user_stream_holder.get("mgr")
+        if mgr is not None:
+            try:
+                await mgr.stop()
+            except Exception:
+                pass
+        try:
+            await binance_client.close()
+        except Exception:
+            pass
+        try:
+            from telegram.dedicated_bot import get_dedicated_bot
+            dbot = get_dedicated_bot()
+            if dbot is not None:
+                dbot.stop()
+        except Exception:
+            pass
+        try:
+            if hasattr(ai_trader, "sentiment_guardian") and ai_trader.sentiment_guardian is not None:
+                await ai_trader.sentiment_guardian.close()
+        except Exception:
+            pass
+        try:
+            tg_c = getattr(telegram_svc, "_client", None)
+            if tg_c is not None and tg_c.is_connected():
+                await tg_c.disconnect()
+        except Exception:
+            pass
+
+    router.shutdown_cleanup = shutdown_cleanup
 
 
     # Auto-start Telegram listener in background if session authorized
@@ -211,31 +428,57 @@ def create_api_router(
 
     router.listener_task_starter = run_listener_loop
 
-    # Dedicated Telegram Bot Runner (Interactive AI Council & Telemetry)
+    # Dedicated Telegram Bot Runner (Interactive AI Council, Breaking News & Telemetry)
+    dedicated_bot_state: Dict[str, Any] = {"started": False, "bot": None, "task": None}
+
+    def _resolve_bot_token() -> Optional[str]:
+        return (
+            getattr(getattr(config, "notifications", None), "notification_bot_token", None)
+            or os.environ.get("NOTIFICATION_BOT_TOKEN")
+            or os.environ.get("TELEGRAM_BOT_TOKEN")
+        )
+
     async def run_dedicated_bot_loop():
-        while True:
-            try:
-                token = getattr(getattr(config, "notifications", None), "notification_bot_token", None) or os.environ.get("TELEGRAM_BOT_TOKEN")
-                if token:
-                    from telegram.dedicated_bot import DedicatedTelegramBot
-                    bot = DedicatedTelegramBot(bot_token=token, config=config)
-                    if bot.is_configured:
-                        await bot.run()
-                await asyncio.sleep(10)
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.error(f"Dedicated bot runner crashed: {e}, restarting in 5s...")
-                await asyncio.sleep(5)
+        if dedicated_bot_state["started"]:
+            return
+        dedicated_bot_state["started"] = True
+        try:
+            while True:
+                try:
+                    token = _resolve_bot_token()
+                    if token:
+                        from telegram.dedicated_bot import DedicatedTelegramBot
+                        prev_bot = dedicated_bot_state.get("bot")
+                        if prev_bot is not None:
+                            try:
+                                prev_bot.stop()
+                            except Exception:
+                                pass
+                        shared_guardian = getattr(ai_trader, "sentiment_guardian", None)
+                        bot = DedicatedTelegramBot(
+                            bot_token=token,
+                            config=config,
+                            news_guardian=shared_guardian,
+                        )
+                        dedicated_bot_state["bot"] = bot
+                        if bot.is_configured:
+                            await bot.run()
+                    await asyncio.sleep(8)
+                except asyncio.CancelledError:
+                    prev_bot = dedicated_bot_state.get("bot")
+                    if prev_bot is not None:
+                        prev_bot.stop()
+                    break
+                except Exception as e:
+                    logger.error(f"Dedicated bot runner crashed: {e}, restarting in 5s...")
+                    await asyncio.sleep(5)
+        finally:
+            dedicated_bot_state["started"] = False
 
     router.dedicated_bot_task_starter = run_dedicated_bot_loop
 
-    try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(run_listener_loop())
-        loop.create_task(run_dedicated_bot_loop())
-    except RuntimeError:
-        pass
+    # Note: server.py lifespan owns starting listener_task_starter and dedicated_bot_task_starter
+    # to guarantee strict single-instance polling (eliminates Telegram 409 Conflict).
 
     # Token Dependency for HTTP requests
     def verify_token(x_session_token: Optional[str] = Header(None)):
@@ -251,13 +494,37 @@ def create_api_router(
     @router.get("/health")
     async def get_health():
         # Clean health check: NEVER exposes session token
+        now_t = time.time()
+        uptime_sec = round(max(0.0, now_t - worker_started_at), 1)
+        db_ok = False
+        try:
+            with db.get_connection() as conn:
+                row = conn.execute("SELECT 1").fetchone()
+                db_ok = bool(row and row[0] == 1)
+        except Exception:
+            db_ok = False
+
+        ai_age = round(max(0.0, now_t - float(worker_heartbeats["ai_last_beat"])), 1)
+        recon_age = round(max(0.0, now_t - float(worker_heartbeats["recon_last_beat"])), 1)
+        in_test = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        worker_stalled = (not in_test) and (uptime_sec > 120.0) and (ai_age > 180.0 or recon_age > 180.0)
+        status_label = "UNHEALTHY" if not db_ok else ("DEGRADED" if worker_stalled else "HEALTHY")
+
         return {
-            "status": "HEALTHY",
-            "version": "2.9.1",
+            "status": status_label,
+            "version": "2.9.8",
             "mode": config.mode.value,
             "live_trading_enabled": config.live_trading_enabled,
             "engine_status": trading_svc.get_engine_status().value,
             "entry_enabled": trading_svc.is_entry_enabled(),
+            "db_healthy": db_ok,
+            "worker_stalled": worker_stalled,
+            "uptime_seconds": uptime_sec,
+            "ai_worker_age_sec": ai_age,
+            "recon_worker_age_sec": recon_age,
+            "ai_errors": worker_heartbeats["ai_errors"],
+            "recon_errors": worker_heartbeats["recon_errors"],
+            "ws_connected": worker_heartbeats["ws_connected"],
         }
 
     @router.get("/handshake")
@@ -271,25 +538,39 @@ def create_api_router(
             "session_token": session_token,
         }
 
+    async def _bg_income_sync():
+        c = None
+        try:
+            c = BinanceFuturesClient(config)
+            await asyncio.wait_for(stats_svc.sync_binance_income(c, days_back=30), timeout=15.0)
+        except Exception:
+            pass
+        finally:
+            last_income_sync["time"] = time.time()
+            last_income_sync["running"] = False
+            if c is not None:
+                try:
+                    await c.close()
+                except Exception:
+                    pass
+
     @router.get("/snapshot", dependencies=[Depends(verify_token)])
     async def get_snapshot():
         telemetry = stats_svc.get_telegram_telemetry()
         account = binance_svc.get_cached_snapshot()
         if binance_svc.has_credentials():
             try:
-                account = await asyncio.wait_for(binance_svc.sync_account(force=False), timeout=8.0)
+                account = await asyncio.wait_for(binance_svc.sync_account(force=False), timeout=5.0)
             except Exception:
                 account = binance_svc.get_cached_snapshot()
 
-            # Periodic background sync of realized PnL from Binance income
-            if time.time() - last_income_sync["time"] > 60.0:
-                try:
-                    c = BinanceFuturesClient(config)
-                    await stats_svc.sync_binance_income(c, days_back=30)
-                    last_income_sync["time"] = time.time()
-                    await c.close()
-                except Exception:
-                    pass
+            # Non-blocking background sync of realized PnL from Binance income
+            if (
+                not last_income_sync.get("running")
+                and time.time() - last_income_sync["time"] > 60.0
+            ):
+                last_income_sync["running"] = True
+                asyncio.create_task(_bg_income_sync())
 
         pnl_today = stats_svc.get_pnl_summary(0)
         pnl_7d = stats_svc.get_pnl_summary(6)
@@ -420,25 +701,132 @@ def create_api_router(
         return {"success": True, "allowed_chat_ids": config.telegram.allowed_chat_ids}
 
     class DedicatedBotTokenModel(BaseModel):
-        bot_token: str
+        bot_token: Optional[str] = None
         chat_id: Optional[int] = None
+        enabled: Optional[bool] = True
+
+    @router.get("/telegram/bot-status", dependencies=[Depends(verify_token)])
+    async def get_dedicated_bot_status():
+        from telegram.dedicated_bot import get_dedicated_bot
+        bot = dedicated_bot_state.get("bot") or get_dedicated_bot()
+        token = _resolve_bot_token()
+        chat_id = (
+            getattr(getattr(config, "notifications", None), "notification_chat_id", None)
+            or os.environ.get("NOTIFICATION_CHAT_ID")
+        )
+        enabled = bool(getattr(getattr(config, "notifications", None), "telegram_notification_enabled", False))
+        masked_tok = f"{token[:6]}...{token[-4:]}" if token and len(token) > 12 else None
+        if bot is not None:
+            st = bot.get_connection_status()
+            st["enabled"] = enabled
+            st["token_masked"] = masked_tok
+            st["notification_chat_id"] = int(chat_id) if chat_id and str(chat_id).lstrip("-").isdigit() else chat_id
+            return st
+        return {
+            "configured": bool(token and ":" in token),
+            "enabled": enabled,
+            "running": False,
+            "connected": False,
+            "bot_username": None,
+            "bot_first_name": None,
+            "token_masked": masked_tok,
+            "authorized_chat_ids": [int(chat_id)] if chat_id and str(chat_id).lstrip("-").isdigit() else [],
+            "notification_chat_id": int(chat_id) if chat_id and str(chat_id).lstrip("-").isdigit() else chat_id,
+            "uptime_sec": 0.0,
+            "last_poll_age_sec": None,
+            "messages_sent": 0,
+            "updates_processed": 0,
+            "last_error": None,
+        }
 
     @router.post("/telegram/bot-token", dependencies=[Depends(verify_token)])
     async def set_dedicated_bot_token(body: DedicatedBotTokenModel):
         if not getattr(config, "notifications", None):
             from config.config import NotificationsConfig
             config.notifications = NotificationsConfig()
-        token = body.bot_token.strip()
-        config.notifications.notification_bot_token = token
-        config.notifications.telegram_notification_enabled = True
-        if body.chat_id:
-            config.notifications.notification_chat_id = body.chat_id
+        token = (body.bot_token or "").strip() or _resolve_bot_token() or ""
+        if token:
+            config.notifications.notification_bot_token = token
+        config.notifications.telegram_notification_enabled = True if body.enabled is None else bool(body.enabled)
+        if body.chat_id is not None:
+            config.notifications.notification_chat_id = int(body.chat_id)
         save_config(config)
-        from telegram.dedicated_bot import DedicatedTelegramBot
-        bot = DedicatedTelegramBot(bot_token=token, config=config)
-        if bot.is_configured:
-            asyncio.create_task(bot.run())
-        return {"success": True, "bot_configured": True}
+
+        # Cleanly stop previous bot instance so run_dedicated_bot_loop restarts seamlessly without 409 Conflict
+        prev_bot = dedicated_bot_state.get("bot")
+        if prev_bot is not None:
+            if body.chat_id is not None:
+                prev_bot.authorized_chat_ids.add(int(body.chat_id))
+            if token and prev_bot.token != token:
+                prev_bot.stop()
+        elif token and not dedicated_bot_state.get("started"):
+            asyncio.create_task(run_dedicated_bot_loop())
+
+        return {
+            "success": True,
+            "bot_configured": bool(token and ":" in token),
+            "chat_id": config.notifications.notification_chat_id,
+            "enabled": config.notifications.telegram_notification_enabled,
+        }
+
+    @router.post("/telegram/test-notify", dependencies=[Depends(verify_token)])
+    async def test_telegram_bot_notification():
+        from telegram.dedicated_bot import DedicatedTelegramBot, get_dedicated_bot
+        bot = dedicated_bot_state.get("bot") or get_dedicated_bot()
+        if bot is None:
+            token = _resolve_bot_token()
+            if not token:
+                return {"success": False, "error": "Chưa cấu hình Telegram Bot Token."}
+            bot = DedicatedTelegramBot(
+                bot_token=token,
+                config=config,
+                news_guardian=getattr(ai_trader, "sentiment_guardian", None),
+            )
+        return await bot.send_test_ping()
+
+    @router.post("/telegram/send-news-brief", dependencies=[Depends(verify_token)])
+    async def send_news_brief_to_telegram():
+        from telegram.dedicated_bot import DedicatedTelegramBot, get_dedicated_bot
+        bot = dedicated_bot_state.get("bot") or get_dedicated_bot()
+        if bot is None:
+            token = _resolve_bot_token()
+            if not token:
+                return {"success": False, "error": "Chưa cấu hình Telegram Bot Token."}
+            bot = DedicatedTelegramBot(
+                bot_token=token,
+                config=config,
+                news_guardian=getattr(ai_trader, "sentiment_guardian", None),
+            )
+        if not bot.authorized_chat_ids:
+            return {"success": False, "error": "Chưa có Chat ID Telegram để gửi bản tin."}
+        await bot._broadcast_gemini_news_digest()
+        return {"success": True, "message": "Đã gửi Bản Tin Đọc Báo & Lịch Kinh Tế Mỹ lên Telegram!"}
+
+    @router.get("/news/intelligence", dependencies=[Depends(verify_token)])
+    async def get_market_news_intelligence(
+        symbol: Optional[str] = Query(None),
+        refresh: bool = Query(False),
+    ):
+        guardian = getattr(ai_trader, "sentiment_guardian", None)
+        if guardian is None:
+            from services.market_sentiment_news_guardian import MarketSentimentNewsGuardian
+            guardian = MarketSentimentNewsGuardian(config=config)
+        btc_p, btc_chg = 0.0, 0.0
+        try:
+            btc_ctx = await binance_client.get_market_trend_context("BTCUSDT")
+            btc_p = float(btc_ctx.get("last_close", 0.0) or 0.0)
+            btc_chg = float(btc_ctx.get("change_24h", 0.0) or 0.0)
+        except Exception:
+            pass
+        snap = await guardian.get_market_intelligence_snapshot(
+            symbol=symbol,
+            force_refresh=refresh,
+            btc_price=btc_p,
+            btc_change_24h=btc_chg,
+        )
+        snap["btc_price"] = btc_p
+        snap["btc_change_24h"] = btc_chg
+        return snap
 
     @router.post("/telegram/auto-join-elite", dependencies=[Depends(verify_token)])
     async def auto_join_elite():
@@ -1281,12 +1669,13 @@ def create_api_router(
         require_live_close_confirmation(x_confirm_live)
         try:
             client = BinanceFuturesClient(config)
-            owned_symbols = {
-                row["symbol"]
-                for row in db.get_connection().execute(
-                    "SELECT DISTINCT symbol FROM signals WHERE state IN ('ENTRY_PENDING','PARTIALLY_FILLED','OPEN_PROTECTED','EXITING')"
-                ).fetchall()
-            }
+            with db.get_connection() as conn:
+                owned_symbols = {
+                    row["symbol"]
+                    for row in conn.execute(
+                        "SELECT DISTINCT symbol FROM signals WHERE state IN ('ENTRY_PENDING','PARTIALLY_FILLED','OPEN_PROTECTED','EXITING')"
+                    ).fetchall()
+                }
             positions = [p for p in await client.get_open_positions() if p.get("symbol") in owned_symbols]
             closed_symbols = []
             for pos in positions:
@@ -1464,6 +1853,17 @@ def create_api_router(
     async def get_alerts(limit: int = Query(50)):
         return alert_svc.get_alerts(limit=limit)
 
+    @router.get("/testnet/history", dependencies=[Depends(verify_token)])
+    async def get_testnet_history(limit: int = Query(100, ge=1, le=500)):
+        from execution.testnet_history import read_runs
+
+        history_path = Path(config.data_dir) / "testnet" / "runs.jsonl"
+        try:
+            runs = read_runs(history_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=500, detail=make_error_response("TESTNET_HISTORY_INVALID", str(exc))) from exc
+        return {"success": True, "runs": list(reversed(runs[-limit:]))}
+
     @router.post("/alerts/mark-all-read", dependencies=[Depends(verify_token)])
     async def mark_all_alerts_read():
         count = alert_svc.mark_all_as_read()
@@ -1622,28 +2022,32 @@ def create_api_router(
             if config.ferrari_mode_enabled:
                 config.risk.max_leverage = 30
                 config.risk.default_leverage = 20
-                config.risk.max_total_open_risk_pct = Decimal("7.5")
-                config.risk.max_margin_per_trade_pct = Decimal("10.0")
-                config.risk.risk_per_signal_pct = Decimal("1.8")
-                config.risk.max_active_signals = 4
+                config.risk.max_total_open_risk_pct = Decimal("9.5")
+                config.risk.max_margin_per_trade_pct = Decimal("15.0")
+                config.risk.risk_per_signal_pct = Decimal("2.2")
+                if body.max_active_signals is None:
+                    config.risk.max_active_signals = 4
                 config.risk.breakeven_after_tp1_default = True
                 config.risk.fee_buffer_pct = Decimal("0.15")
-                config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FRONT_LOADED_50_30_20
-                config.execution.tp1_target_weight_pct = Decimal("50.0")
+                if body.tp1_target_weight_pct is None:
+                    config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FRONT_LOADED_50_30_20
+                    config.execution.tp1_target_weight_pct = Decimal("50.0")
                 config.execution.breakeven_offset_pct = Decimal("0.15")
                 config.execution.min_rr_tp1 = Decimal("1.50")
                 config.execution.breakeven_trigger_tp_index = 1
             else:
                 config.risk.max_leverage = 20
                 config.risk.default_leverage = 15
-                config.risk.max_total_open_risk_pct = Decimal("5.0")
-                config.risk.max_margin_per_trade_pct = Decimal("5.0")
-                config.risk.risk_per_signal_pct = Decimal("1.2")
-                config.risk.max_active_signals = 3
+                config.risk.max_total_open_risk_pct = Decimal("8.5")
+                config.risk.max_margin_per_trade_pct = Decimal("15.0")
+                config.risk.risk_per_signal_pct = Decimal("2.0")
+                if body.max_active_signals is None:
+                    config.risk.max_active_signals = 3
                 config.risk.breakeven_after_tp1_default = True
                 config.risk.fee_buffer_pct = Decimal("0.15")
-                config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FRONT_LOADED_50_30_20
-                config.execution.tp1_target_weight_pct = Decimal("50.0")
+                if body.tp1_target_weight_pct is None:
+                    config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FIXED_35_35_30
+                    config.execution.tp1_target_weight_pct = Decimal("35.0")
                 config.execution.breakeven_offset_pct = Decimal("0.15")
                 config.execution.min_rr_tp1 = Decimal("1.50")
                 config.execution.breakeven_trigger_tp_index = 1
@@ -1706,35 +2110,35 @@ def create_api_router(
     async def toggle_ferrari_mode(body: ToggleFerrariModel):
         config.ferrari_mode_enabled = bool(body.ferrari_mode_enabled)
         if config.ferrari_mode_enabled:
-            config.risk.max_leverage = 30
+            config.risk.max_leverage = 25
             config.risk.default_leverage = 20
-            config.risk.max_total_open_risk_pct = Decimal("7.5")
-            config.risk.max_margin_per_trade_pct = Decimal("10.0")
-            config.risk.risk_per_signal_pct = Decimal("1.8")
-            config.risk.max_active_signals = 4
-            config.risk.breakeven_after_tp1_default = True
-            config.risk.fee_buffer_pct = Decimal("0.15")
-            config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FRONT_LOADED_50_30_20
-            config.execution.tp1_target_weight_pct = Decimal("50.0")
-            config.execution.breakeven_offset_pct = Decimal("0.15")
-            config.execution.min_rr_tp1 = Decimal("1.50")
-            config.execution.breakeven_trigger_tp_index = 1
-            msg = "Đã BẬT FERRARI QUANTUM MODE: Tốc độ tối đa, đòn bẩy 20x-30x, Risk 1.8%, Max 4 lệnh, TP1 50% @ 1.6R, Dời SL Entry + 0.15% bù trọn phí sàn Binance!"
-        else:
-            config.risk.max_leverage = 20
-            config.risk.default_leverage = 15
-            config.risk.max_total_open_risk_pct = Decimal("5.0")
-            config.risk.max_margin_per_trade_pct = Decimal("5.0")
-            config.risk.risk_per_signal_pct = Decimal("1.2")
+            config.risk.max_total_open_risk_pct = Decimal("9.5")
+            config.risk.max_margin_per_trade_pct = Decimal("15.0")
+            config.risk.risk_per_signal_pct = Decimal("2.2")
             config.risk.max_active_signals = 3
             config.risk.breakeven_after_tp1_default = True
             config.risk.fee_buffer_pct = Decimal("0.15")
-            config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FRONT_LOADED_50_30_20
-            config.execution.tp1_target_weight_pct = Decimal("50.0")
+            config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FIXED_35_35_30
+            config.execution.tp1_target_weight_pct = Decimal("35.0")
             config.execution.breakeven_offset_pct = Decimal("0.15")
             config.execution.min_rr_tp1 = Decimal("1.50")
             config.execution.breakeven_trigger_tp_index = 1
-            msg = "Đã kích hoạt CHẾ ĐỘ AN TOÀN CHUẨN QUANT: Risk 1.2%, Đòn bẩy 15x-20x, Max 3 lệnh, TP1 50% @ 1.6R, Dời SL Entry + 0.15% bảo toàn vốn tuyệt đối!"
+            msg = "Đã BẬT FERRARI QUANTUM MODE: Risk 2.2% (Vol-Target tới 2.5%), Max 3 slots, TP 35/35/30, Dời SL Entry + 0.15%!"
+        else:
+            config.risk.max_leverage = 20
+            config.risk.default_leverage = 15
+            config.risk.max_total_open_risk_pct = Decimal("8.5")
+            config.risk.max_margin_per_trade_pct = Decimal("15.0")
+            config.risk.risk_per_signal_pct = Decimal("2.0")
+            config.risk.max_active_signals = 3
+            config.risk.breakeven_after_tp1_default = True
+            config.risk.fee_buffer_pct = Decimal("0.15")
+            config.execution.multi_tp_default_weight_mode = MultiTPWeightMode.FIXED_35_35_30
+            config.execution.tp1_target_weight_pct = Decimal("35.0")
+            config.execution.breakeven_offset_pct = Decimal("0.15")
+            config.execution.min_rr_tp1 = Decimal("1.50")
+            config.execution.breakeven_trigger_tp_index = 1
+            msg = "Đã kích hoạt CHAMP_3SL_CLEAN QUANT: Risk 2.0% (Vol-Target 1.3–2.5%), Max 3 slots, TP 35/35/30, Dời SL Entry + 0.15%!"
 
         save_config(config)
         await event_bus.publish("backend_status_changed", {"ferrari_mode_enabled": config.ferrari_mode_enabled})
@@ -1931,7 +2335,7 @@ def create_api_router(
     @router.post("/shutdown", dependencies=[Depends(verify_token)])
     async def graceful_shutdown():
         """
-        Gracefully terminates backend server after delivering HTTP 200 response.
+        Gracefully terminates backend server via SIGINT so lifespan cleanup & SQLite WAL checkpoint execute cleanly.
         """
         alert_svc.add_alert(
             AlertLevel.INFO,
@@ -1941,13 +2345,13 @@ def create_api_router(
         )
         def _terminate():
             try:
+                os.kill(os.getpid(), signal.SIGINT)
+            except Exception:
                 import sys
                 sys.exit(0)
-            finally:
-                os._exit(0)
 
         loop = asyncio.get_running_loop()
-        loop.call_later(0.4, _terminate)
+        loop.call_later(0.3, _terminate)
         return {"success": True, "message": "Backend đang tắt an toàn..."}
 
     # -------------------------------------------------------------
@@ -2051,6 +2455,12 @@ def create_api_router(
             equity = Decimal("92.21")
         is_ferrari = bool(getattr(config, "ferrari_mode_enabled", False))
         max_pos = int(getattr(config.risk, "max_active_signals", 20 if is_ferrari else 4))
-        return RiskEngine.get_compounding_stage(equity, max_positions_override=max_pos, ferrari_mode=is_ferrari)
+        cfg_risk = float(getattr(config.risk, "risk_per_signal_pct", 2.0))
+        return RiskEngine.get_compounding_stage(
+            equity,
+            max_positions_override=max_pos,
+            ferrari_mode=is_ferrari,
+            risk_pct_override=None if is_ferrari else cfg_risk,
+        )
 
     return router

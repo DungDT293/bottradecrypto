@@ -1,11 +1,15 @@
-# TELEGRAM BINANCE SIGNAL EXECUTOR (v2.8.0 QUANTUM VPS MASTER)
+# TELEGRAM BINANCE SIGNAL EXECUTOR (v2.9.8 QUANTUM SUITE)
 
-[![Tests Passing](https://img.shields.io/badge/Tests-282%2F282%20PASS%20(100%25)-success?style=for-the-badge&logo=pytest)](file:///e:/TOOL%20DUNG%20CODE/bottradecrypto/tests)
-[![Release Version](https://img.shields.io/badge/Release-v2.8.0%20VPS%20Master-blueviolet?style=for-the-badge&logo=rocket)](docs/RELEASE_NOTES_v2.8.0.md)
-[![Execution Mode](https://img.shields.io/badge/Binance-Futures%20USD--M-F0B90B?style=for-the-badge&logo=binance)](file:///e:/TOOL%20DUNG%20CODE/bottradecrypto/exchange/binance_client.py)
-[![AI Architecture](https://img.shields.io/badge/Dual--AI-Gemini%205--Key%20Pool%20(75%20RPM)-blue?style=for-the-badge&logo=google)](file:///e:/TOOL%20DUNG%20CODE/bottradecrypto/services/gemini_autonomous_trader.py)
+[![Release Version](https://img.shields.io/badge/Release-v2.9.8%20Quantum%20Suite-blueviolet?style=for-the-badge&logo=rocket)](docs/QUANT_AUDIT_AND_NEW_ALPHA_REPORT_2026-12.md)
+[![Execution Mode](https://img.shields.io/badge/Binance-Futures%20USD--M-F0B90B?style=for-the-badge&logo=binance)](exchange/binance_client.py)
+[![AI Architecture](https://img.shields.io/badge/Dual--AI-Gemini%205--Key%20Pool%20(75%20RPM)-blue?style=for-the-badge&logo=google)](services/gemini_autonomous_trader.py)
 
-Hệ thống tự động hóa giao dịch tiền mã hóa cấp định lượng tổ chức (Institutional Crypto Futures Quant System) tích hợp **Dual-AI (Google Gemini 3.5 Flash 5-Key Pool 75 RPM + Hội Đồng Lượng Tử Zero-Latency 356ms)**, tiếp nhận tín hiệu từ các kênh Telegram tinh hoa qua MTProto Telethon cá nhân (Read-Only), và trợ lý tương tác điều phối **Dedicated Jarvis Bot Mark 85** trực chiến 24/7/365 trên Cloud VPS.
+> [!IMPORTANT]
+> **Bản cập nhật mới nhất `v2.9.8` & Báo cáo Kiểm định Định lượng (12/2026):**
+> - **Sửa lỗi vận hành `v2.9.8`:** Xác minh tin tức sốc (`HACK` / `DEPEG`) qua **Gemini API** (tránh tin giả `@whale_alert_io` cắt lệnh oan), tự động nhả khóa `VOLATILITY_HALT` khi hết cooldown, và đồng bộ Bot Telegram `/scan` + `/status`.
+> - **Kiểm định 5 năm thực tế & Chiến lược mới:** Xem đầy đủ tại **[QUANT_AUDIT_AND_NEW_ALPHA_REPORT_2026-12.md](docs/QUANT_AUDIT_AND_NEW_ALPHA_REPORT_2026-12.md)** và thư mục test **[research/quant_audit_2026_12/](research/quant_audit_2026_12/)**.
+
+Hệ thống tự động hóa giao dịch tiền mã hóa định lượng cho Binance USD-M Futures, tích hợp **Desktop App (Tauri + React + Python FastAPI)**, **Dual-AI (Google Gemini 5-Key Pool)**, **Dedicated Jarvis Telegram Bot (`v2.9.8`)**, và **bộ kiểm định backtest chuẩn 0-lookahead**.
 
 Phiên bản **v2.8.0 Quantum VPS Master** mang đến các bước tiến vượt bậc: **Pool 5 Gemini API Keys xoay vòng 75 RPM**, **AI Audit Vị Thế (`/audit`)**, **Radar Săn Kèo Xác Suất Cao (`/radar`)**, **Hội thoại Tự nhiên Jarvis NLP (`/ask`)**, cơ chế **NSIS Pre-Install Process Killer Hooks** triệt tiêu lỗi khóa ghi đè tệp khi nâng cấp ứng dụng, và bảng sao kê **Coin-by-Coin PnL Breakdown** khớp 100% chuẩn kế toán Binance Futures: [Sổ tay triển khai VPS](docs/VPS_DEPLOYMENT_GUIDE.md).
 

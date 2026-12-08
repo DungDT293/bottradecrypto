@@ -117,23 +117,31 @@ def create_app(
         if hasattr(app.state, "dedicated_bot_task_starter") and callable(app.state.dedicated_bot_task_starter):
             dedicated_bot_task = asyncio.create_task(app.state.dedicated_bot_task_starter())
 
+        user_stream_task = None
+        if hasattr(app.state, "user_stream_task_starter") and callable(app.state.user_stream_task_starter):
+            user_stream_task = asyncio.create_task(app.state.user_stream_task_starter())
+
         yield
-        # Shutdown hook: Clean up metadata
-        if listener_task and not listener_task.done():
-            listener_task.cancel()
-        if reconciliation_task and not reconciliation_task.done():
-            reconciliation_task.cancel()
-        if ai_trader_task and not ai_trader_task.done():
-            ai_trader_task.cancel()
-        if dedicated_bot_task and not dedicated_bot_task.done():
-            dedicated_bot_task.cancel()
+        # Shutdown hook: Gracefully cancel workers, flush WAL, close sockets/sessions
+        for t in (user_stream_task, listener_task, reconciliation_task, ai_trader_task, dedicated_bot_task):
+            if t and not t.done():
+                t.cancel()
+        if hasattr(app.state, "shutdown_cleanup") and callable(app.state.shutdown_cleanup):
+            try:
+                await app.state.shutdown_cleanup()
+            except Exception:
+                pass
+        try:
+            db.wal_checkpoint("TRUNCATE")
+        except Exception:
+            pass
         if handshake_mgr:
             handshake_mgr.cleanup()
 
 
     app = FastAPI(
         title="Telegram Binance Signal Executor API",
-        version="2.8.0",
+        version="2.9.8",
         docs_url="/docs" if config.mode.value != "LIVE" else None,
         redoc_url=None,
         lifespan=lifespan,
@@ -182,6 +190,10 @@ def create_app(
         app.state.ai_trader_task_starter = api_router.ai_trader_task_starter
     if hasattr(api_router, "dedicated_bot_task_starter"):
         app.state.dedicated_bot_task_starter = api_router.dedicated_bot_task_starter
+    if hasattr(api_router, "user_stream_task_starter"):
+        app.state.user_stream_task_starter = api_router.user_stream_task_starter
+    if hasattr(api_router, "shutdown_cleanup"):
+        app.state.shutdown_cleanup = api_router.shutdown_cleanup
 
     app.include_router(api_router, prefix="/api")
     app.include_router(api_router, prefix="")

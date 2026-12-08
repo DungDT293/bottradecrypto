@@ -6,6 +6,10 @@ import {
   History,
   BarChart2,
   FileText,
+  Users,
+  ListChecks,
+  Radio,
+  ClipboardCheck,
   Settings,
   ShieldCheck,
 } from "lucide-react";
@@ -29,6 +33,10 @@ export const Sidebar: React.FC = () => {
     { key: "trading", label: "Đang giao dịch", icon: TrendingUp },
     { key: "history", label: "Lịch sử", icon: History },
     { key: "stats", label: "Thống kê & PnL", icon: BarChart2 },
+    { key: "groups", label: "Nhóm Telegram", icon: Users },
+    { key: "leaderboard", label: "Xếp hạng nhóm", icon: ListChecks },
+    { key: "signals", label: "Tín hiệu", icon: Radio },
+    { key: "reviews", label: "Duyệt tín hiệu", icon: ClipboardCheck },
     { key: "connections", label: "Kết nối", icon: Link2 },
     { key: "logs", label: "Nhật ký & Cảnh báo", icon: FileText, badge: unreadAlerts },
     { key: "settings", label: "Cài đặt", icon: Settings },
@@ -40,7 +48,7 @@ export const Sidebar: React.FC = () => {
         <ShieldCheck size={24} className="text-success" />
         <div>
           <h1>Signal Executor</h1>
-          <div style={{ fontSize: "11px", color: "var(--text-muted)" }}>v2.9.1 Quantum VPS Master</div>
+          <div style={{ fontSize: "11px", color: "var(--text-muted)" }}>v2.9.8 Quantum Quant Master</div>
         </div>
 
       </div>
@@ -73,8 +81,8 @@ export const Sidebar: React.FC = () => {
           </span>
         </div>
         <div style={{ fontSize: "11px", color: "var(--text-muted)" }}>
-          Chế độ: <strong style={{ color: snapshot?.mode === "LIVE" ? "#10b981" : "var(--text-secondary)" }}>
-            {snapshot?.mode === "LIVE" ? "TIỀN THẬT (LIVE)" : (snapshot?.mode || "LIVE")}
+          Chế độ:          <strong style={{ color: snapshot?.mode === "LIVE" ? "#ef4444" : snapshot?.mode === "TESTNET" ? "#3b82f6" : "var(--text-secondary)" }}>
+            {snapshot?.mode === "LIVE" ? "TIỀN THẬT (LIVE)" : (snapshot?.mode || "READ_ONLY")}
           </strong>
         </div>
       </div>

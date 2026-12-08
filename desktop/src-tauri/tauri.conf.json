@@ -1,11 +1,11 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "telegram-binance-signal-executor",
-  "version": "2.9.1",
+  "version": "2.9.8",
   "identifier": "com.bottradecrypto.executor",
 
   "build": {
-    "beforeBuildCommand": "npm.cmd run build",
+    "beforeBuildCommand": "bun run build",
     "frontendDist": "../dist"
   },
   "app": {

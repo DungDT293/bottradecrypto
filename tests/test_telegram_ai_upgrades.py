@@ -117,36 +117,48 @@ async def test_cmd_ai_audit_positions_with_positions(mock_config):
 async def test_cmd_jarvis_scan_with_gemini(mock_config):
     bot = DedicatedTelegramBot(config=mock_config)
     bot.send_message = AsyncMock(return_value=True)
+    bot.config.ai.watchlist = ["BTCUSDT", "SOLUSDT", "ETHUSDT", "AVAXUSDT", "OPUSDT", "NEARUSDT"]
 
-    mock_scan_ai = {
-        "radar_summary": "Dòng tiền tập trung quanh nhóm layer 1.",
-        "setups": [
-            {
-                "symbol": "SOLUSDT",
-                "side": "LONG",
-                "confidence": 88,
-                "risk_reward": "2.5:1",
-                "entry_zone": "178.5 - 179.0",
-                "stop_loss": "176.5",
-                "take_profit_1": "182.5",
-                "take_profit_2": "185.0",
-                "take_profit_3": "189.0",
-                "thesis": "RSI 1H phân kỳ ẩn tại hỗ trợ EMA50.",
-            }
-        ],
+    fake_snaps = {
+        "BTCUSDT": {"symbol": "BTCUSDT", "current_price": 95000.0, "change_24h_pct": 1.1, "trend_4h": "BULLISH", "adx_4h": 27.0, "ret_14d_vol_adj": 0.4, "rsi_14": 54.0},
+        "SOLUSDT": {"symbol": "SOLUSDT", "current_price": 179.0, "change_24h_pct": 4.2, "trend_4h": "BULLISH", "adx_4h": 28.0, "ret_14d_vol_adj": 1.3, "rsi_14": 45.0},
+        "ETHUSDT": {"symbol": "ETHUSDT", "current_price": 3400.0, "change_24h_pct": 1.5, "trend_4h": "BULLISH", "adx_4h": 24.0, "ret_14d_vol_adj": 0.8, "rsi_14": 51.0},
+        "AVAXUSDT": {"symbol": "AVAXUSDT", "current_price": 32.5, "change_24h_pct": 2.0, "trend_4h": "BULLISH", "adx_4h": 23.0, "ret_14d_vol_adj": 0.6, "rsi_14": 49.0},
+        "OPUSDT": {"symbol": "OPUSDT", "current_price": 1.85, "change_24h_pct": -0.5, "trend_4h": "BEARISH", "adx_4h": 20.0, "ret_14d_vol_adj": -0.2, "rsi_14": 46.0},
+        "NEARUSDT": {"symbol": "NEARUSDT", "current_price": 5.10, "change_24h_pct": -1.2, "trend_4h": "BEARISH", "adx_4h": 22.0, "ret_14d_vol_adj": -0.6, "rsi_14": 41.0},
+    }
+    fake_setup = {
+        "has_setup": True,
+        "symbol": "SOLUSDT",
+        "direction": "LONG",
+        "archetype": "HYBRID_EMA_LIMIT_PULLBACK",
+        "confidence": 88,
+        "estimated_rr": 2.5,
+        "entry_price": 178.5,
+        "stop_loss": 176.5,
+        "take_profit_1": 182.5,
+        "take_profit_2": 185.0,
+        "take_profit_3": 189.0,
+        "rationale": "RS top leader PULLBACK 2H->4H chuẩn v2.9.7.",
     }
 
-    with patch.object(bot, "_query_gemini_ai", new_callable=AsyncMock) as mock_ai:
-        mock_ai.return_value = mock_scan_ai
+    with patch("exchange.binance_client.BinanceFuturesClient") as MockClient, \
+         patch("services.gemini_autonomous_trader.GeminiAutonomousTrader") as MockTrader, \
+         patch("services.quantum_ai_engine.fetch_funding_rates_map", AsyncMock(return_value={})), \
+         patch("services.quantum_ai_engine.QuantumAIEngine.evaluate_admin_archetypes", side_effect=lambda s: fake_setup if s.get("symbol") == "SOLUSDT" else None), \
+         patch.object(bot, "_query_gemini_ai", new_callable=AsyncMock) as mock_ai:
+        MockClient.return_value.close = AsyncMock()
+        MockTrader.return_value.get_market_snapshot = AsyncMock(side_effect=lambda sym: dict(fake_snaps[sym]))
+        mock_ai.return_value = "Dòng tiền tập trung quanh nhóm RS Leaders khi BTC 4H BULLISH."
 
         await bot._cmd_jarvis_scan(chat_id=7031661467)
 
         assert bot.send_message.call_count >= 2
         final_call = bot.send_message.call_args[0][1]
-        assert "KÈO TIỀM NĂNG GEMINI AI" in final_call
+        assert "RADAR LƯỢNG TỬ v2.9.8" in final_call
         assert "SOLUSDT" in final_call
-        assert "LONG (R:R 2.5:1)" in final_call
-        assert "88%" in final_call
+        assert "Conf 88% | R:R 2.5x" in final_call
+        assert "SoftBE (+0.45R)" in final_call
 
 
 @pytest.mark.asyncio
