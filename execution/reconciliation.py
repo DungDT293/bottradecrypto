@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import time
 import uuid
 from datetime import datetime, timezone, timedelta
@@ -24,27 +25,56 @@ except Exception:
     event_bus = None
 
 
-def build_validated_signal_from_row(row: Dict[str, Any], config: AppConfig) -> ValidatedSignal:
+def build_validated_signal_from_row(
+    row: Dict[str, Any],
+    config: AppConfig,
+    tp1_pct_override: Optional[Decimal] = None,
+) -> ValidatedSignal:
     """Reconstructs a ValidatedSignal object from a SQLite signal row."""
     entries_raw = json.loads(row.get("entries_json") or "[]")
     tps_raw = json.loads(row.get("take_profits_json") or "[]")
 
-    entries = [(Decimal(str(e)), Decimal("1.0")) for e in entries_raw]
+    raw_entry_weights = json.loads(row.get("entry_weights_json") or "[]")
+    if len(raw_entry_weights) == len(entries_raw) and raw_entry_weights:
+        entry_weights = [Decimal(str(w)) for w in raw_entry_weights]
+    else:
+        entry_weights = [Decimal("1") / Decimal(str(len(entries_raw))) for _ in entries_raw] if entries_raw else []
+    entries = list(zip((Decimal(str(e)) for e in entries_raw), entry_weights))
     if not entries:
         entries = [(Decimal("0"), Decimal("1.0"))]
 
-    tp1_pct = float(getattr(config.execution, "tp1_target_weight_pct", Decimal("50.0")))
-    tp_weights = calculate_tp_weights(len(tps_raw), tp1_pct)
+    tp1_pct = (
+        float(tp1_pct_override)
+        if tp1_pct_override is not None
+        else float(getattr(config.execution, "tp1_target_weight_pct", Decimal("50.0")))
+    )
+    raw_tp_weights = json.loads(row.get("tp_weights_json") or "[]")
+    tp_weights = (
+        [Decimal(str(w)) for w in raw_tp_weights]
+        if len(raw_tp_weights) == len(tps_raw) and raw_tp_weights
+        else calculate_tp_weights(len(tps_raw), tp1_pct)
+    )
     take_profits = []
     for i, p_str in enumerate(tps_raw):
         w = tp_weights[i] if i < len(tp_weights) else Decimal("0")
         take_profits.append((Decimal(str(p_str)), w))
 
+    # Recovery must preserve the original signal time when available; using "now"
+    # turns an old order into a fresh signal and breaks TTL/audit decisions.
+    def _stored_dt(value: Any) -> datetime:
+        raw = str(value or "").strip().replace("Z", "+00:00")
+        try:
+            parsed = datetime.fromisoformat(raw)
+            return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+        except (TypeError, ValueError):
+            return datetime.now(timezone.utc)
+
+    original_time = _stored_dt(row.get("created_at"))
     meta = SourceMetadata(
         chat_id=row["chat_id"],
         message_id=row["message_id"],
-        telegram_timestamp=datetime.utcnow(),
-        received_at=datetime.utcnow(),
+        telegram_timestamp=original_time,
+        received_at=original_time,
     )
 
     side_val = str(row.get("side", "LONG")).upper()
@@ -52,6 +82,9 @@ def build_validated_signal_from_row(row: Dict[str, Any], config: AppConfig) -> V
 
     sl_raw = row.get("stop_loss")
     stop_loss = Decimal(str(sl_raw)) if sl_raw is not None and str(sl_raw) != "None" else Decimal("0")
+
+    raw_mm = str(row.get("margin_mode") or getattr(getattr(config, "risk", None), "margin_mode", "CROSSED")).upper()
+    margin_mode = MarginMode.ISOLATED if "ISOLATED" in raw_mm else MarginMode.CROSSED
 
     return ValidatedSignal(
         signal_id=row["signal_id"],
@@ -61,7 +94,7 @@ def build_validated_signal_from_row(row: Dict[str, Any], config: AppConfig) -> V
         stop_loss=stop_loss,
         take_profits=take_profits,
         leverage=int(row.get("leverage") or 5),
-        margin_mode=MarginMode.ISOLATED,
+        margin_mode=margin_mode,
         is_breakeven_after_tp1=getattr(config.risk, "breakeven_after_tp1_default", True),
         risk_pct=Decimal(str(row.get("risk_pct") or "2.0")),
         metadata=meta,
@@ -84,6 +117,9 @@ class ReconciliationEngine:
         order_manager: Optional[OrderManager] = None,
         config: Optional[AppConfig] = None,
         on_slot_freed_callback: Optional[Any] = None,
+        on_position_closed_callback: Optional[Any] = None,
+        regime_shield: Optional[Any] = None,
+        news_guardian: Optional[Any] = None,
     ):
         self.client = exchange_client
         self.db = db
@@ -93,10 +129,15 @@ class ReconciliationEngine:
         self.config = config or getattr(order_manager, "config", None)
         self.trailing_mgr = TrailingTakeProfitManager()
         self.on_slot_freed_callback = on_slot_freed_callback
+        self.on_position_closed_callback = on_position_closed_callback
+        self.regime_shield = regime_shield
+        self.news_guardian = news_guardian
+        self._last_shock_news_poll_ts: float = 0.0
         self._basket_peak_unrealized: Decimal = Decimal("0.0")
         self._daily_target_locked_date: Optional[str] = None
         self._daily_target_locked_today: bool = False
         self._daily_target_locked_ts: float = 0.0
+        self._reconcile_lock: Optional[asyncio.Lock] = None
         self.basket_guard_state: Dict[str, Any] = {
             "basket_unrealized_pnl": 0.0,
             "basket_peak_unrealized": 0.0,
@@ -123,6 +164,25 @@ class ReconciliationEngine:
                     self.on_slot_freed_callback()
             except Exception as ex_cb:
                 logger.warning(f"[RECONCILIATION] Callback on_slot_freed loi: {ex_cb}")
+
+    def _is_donchian_signal(self, sig_id: str) -> bool:
+        """Checks whether a signal originated from DONCHIAN_20_4H_BREAKOUT via signal timeline."""
+        if not str(sig_id or "").startswith("sig_ai_"):
+            return False
+        try:
+            tl_events = self.signal_repo.get_timeline(sig_id) if hasattr(self.signal_repo, "get_timeline") else []
+            return any(
+                "DONCHIAN" in str(ev.get("description", "")).upper()
+                or "DONCHIAN" in str(ev.get("payload_json", "")).upper()
+                for ev in (tl_events or [])
+            )
+        except Exception:
+            return False
+
+    def _build_signal_for_row(self, row: Dict[str, Any]) -> ValidatedSignal:
+        """Builds a ValidatedSignal preserving Donchian 40/30/30 TP1 weights on async GTX fills."""
+        tp1_ov = Decimal("40.0") if self._is_donchian_signal(str(row.get("signal_id", ""))) else None
+        return build_validated_signal_from_row(row, self.config, tp1_pct_override=tp1_ov)
 
     def is_daily_profit_target_cooldown_active(self) -> Tuple[bool, float, str]:
         """
@@ -182,6 +242,20 @@ class ReconciliationEngine:
                 continue
         return False
 
+    @staticmethod
+    def _single_flight_reconcile(fn):
+        import functools
+
+        @functools.wraps(fn)
+        async def wrapper(self, *args, **kwargs):
+            if self._reconcile_lock is None:
+                self._reconcile_lock = asyncio.Lock()
+            async with self._reconcile_lock:
+                return await fn(self, *args, **kwargs)
+
+        return wrapper
+
+    @_single_flight_reconcile
     async def reconcile_all(self) -> Dict[str, Any]:
         report: Dict[str, Any] = {
             "account_one_way": False,
@@ -190,6 +264,8 @@ class ReconciliationEngine:
             "orphaned_cleaned": 0,
             "positions_protected": 0,
             "breakeven_activated": 0,
+            "shock_cancelled_pending": 0,
+            "shock_positions_closed": 0,
             "discrepancies": [],
         }
 
@@ -259,16 +335,34 @@ class ReconciliationEngine:
 
         cleaned_cids = set()
         cleaned_aids = set()
+        claimed_position_symbols = set()
+
+        shock_handled_signals = await self._apply_emergency_shock_defense(
+            active_rows=active_rows,
+            positions_map=positions_map,
+            all_open_orders=all_open_orders,
+            all_open_algos=all_open_algos,
+            report=report,
+        )
 
         for r in active_rows:
             row = dict(r)
             report["active_signals_checked"] += 1
             sig_id = row["signal_id"]
+            if sig_id in shock_handled_signals:
+                continue
             symbol = row["symbol"]
             state = row["state"]
 
             pos = positions_map.get(symbol)
             amt = Decimal(str(pos.get("positionAmt", "0"))) if pos else Decimal("0")
+            if pos is not None and amt != Decimal("0") and symbol in claimed_position_symbols:
+                report["discrepancies"].append(
+                    f"Bỏ qua signal {sig_id}: exchange position {symbol} đã được gán cho signal active khác."
+                )
+                continue
+            if pos is not None and amt != Decimal("0"):
+                claimed_position_symbols.add(symbol)
             entry_p = Decimal(str(pos.get("entryPrice", "0"))) if pos else Decimal("0")
             mark_p = Decimal(str(pos.get("markPrice", "0"))) if pos else Decimal("0")
 
@@ -287,11 +381,24 @@ class ReconciliationEngine:
 
             if state == "ENTRY_PENDING" and amt == Decimal("0"):
                 try:
-                    created_at = datetime.fromisoformat(str(row.get("created_at", "")).replace("Z", "+00:00"))
+                    created_raw = str(row.get("created_at", "")).strip()
+                    if "T" not in created_raw and " " in created_raw:
+                        created_raw = created_raw.replace(" ", "T", 1)
+                    created_at = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
                     if created_at.tzinfo is None:
-                        created_at = created_at.replace(tzinfo=datetime.utcnow().astimezone().tzinfo)
-                    age_seconds = (datetime.now(created_at.tzinfo) - created_at).total_seconds()
-                    ttl = int(getattr(self.config.risk, "entry_order_ttl_seconds", 900))
+                        created_at = created_at.replace(tzinfo=timezone.utc)
+                    age_seconds = (datetime.now(timezone.utc) - created_at.astimezone(timezone.utc)).total_seconds()
+                    base_ttl = int(getattr(self.config.risk, "entry_order_ttl_seconds", 900))
+                    if str(sig_id).startswith("sig_ai_"):
+                        tl_events = self.signal_repo.get_timeline(sig_id) if hasattr(self.signal_repo, "get_timeline") else []
+                        is_donchian = any("DONCHIAN" in str(ev.get("description", "")).upper() or "DONCHIAN" in str(ev.get("payload_json", "")).upper() for ev in (tl_events or []))
+                        if is_donchian:
+                            ai_ttl = int(getattr(getattr(self.config, "execution", None), "ai_donchian_entry_ttl_seconds", 43200))
+                        else:
+                            ai_ttl = int(getattr(getattr(self.config, "execution", None), "ai_pullback_entry_ttl_seconds", 36000))
+                        ttl = max(base_ttl, ai_ttl)
+                    else:
+                        ttl = base_ttl
                     if age_seconds > ttl:
                         await self.order_manager.cancel_pending_entries_for_signal(sig_id, symbol) if self.order_manager else None
                         self.signal_repo.update_signal_state(
@@ -321,7 +428,7 @@ class ReconciliationEngine:
                 )
                 if self.order_manager and self.config:
                     try:
-                        validated_sig = build_validated_signal_from_row(row, self.config)
+                        validated_sig = self._build_signal_for_row(row)
 
                         if not fetch_algos_success:
                             report["discrepancies"].append(
@@ -482,43 +589,60 @@ class ReconciliationEngine:
                         except Exception as exc:
                             report["discrepancies"].append(f"Khong the huy lenh {ord.client_order_id}: {exc}")
 
+                    closing_pnl = 0.0
+                    last_exit_price = 0.0
+                    try:
+                        if self.client and hasattr(self.client, "_request"):
+                            user_trades = await self.client._request(
+                                "GET", "/fapi/v1/userTrades",
+                                params={"symbol": symbol, "limit": 10},
+                                signed=True
+                            ) or []
+                            for ut in user_trades:
+                                pnl = float(ut.get("realizedPnl") or 0.0)
+                                if abs(pnl) > 1e-6:
+                                    closing_pnl += pnl
+                                    last_exit_price = float(ut.get("price") or 0.0)
+                    except Exception:
+                        pass
+
+                    was_sl_loss = closing_pnl < -0.15
+                    close_reason = (
+                        "Đối chiếu: Vị thế đã đóng trên sàn Binance (STOP_LOSS)"
+                        if was_sl_loss
+                        else "Đối chiếu: Vị thế đã đóng trên sàn Binance"
+                    )
                     self.signal_repo.update_signal_state(
                         sig_id,
                         SignalState.CLOSED,
-                        reason="Đối chiếu: Vị thế đã đóng trên sàn Binance",
+                        reason=close_reason,
                     )
                     self.signal_repo.record_timeline_event(
                         sig_id,
                         "POSITION_CLOSED_RECONCILED",
-                        f"Vị thế {symbol} đã hoàn tất đóng trên sàn Binance",
+                        f"Vị thế {symbol} đã hoàn tất đóng trên sàn Binance (PnL={closing_pnl:+.2f}$)",
                     )
+
+                    if self.on_position_closed_callback:
+                        try:
+                            cb_res = self.on_position_closed_callback(symbol, was_loss=was_sl_loss)
+                            if asyncio.iscoroutine(cb_res):
+                                await cb_res
+                        except Exception:
+                            pass
 
                     # Thẩm định kết quả đóng vị thế & phát sóng thông báo thông minh qua Telegram
                     try:
                         from telegram.dedicated_bot import get_dedicated_bot
                         bot = get_dedicated_bot()
                         if bot and bot.is_configured:
-                            user_trades = await self.client._request(
-                                "GET", "/fapi/v1/userTrades",
-                                params={"symbol": symbol, "limit": 10},
-                                signed=True
-                            ) or []
-
-                            closing_pnl = 0.0
-                            last_exit_price = 0.0
-                            for ut in user_trades:
-                                pnl = float(ut.get("realizedPnl") or 0.0)
-                                if abs(pnl) > 1e-6:
-                                    closing_pnl += pnl
-                                    last_exit_price = float(ut.get("price") or 0.0)
-
                             all_sig_orders = self.order_repo.get_orders_for_signal(sig_id)
                             tp_orders = [o for o in all_sig_orders if "tp_" in o.client_order_id]
                             filled_tps = [o for o in tp_orders if o.status == "FILLED"]
 
                             if len(filled_tps) >= 3 or (closing_pnl > 0.1 and len(filled_tps) >= len(tp_orders) and len(tp_orders) > 0):
                                 asyncio.create_task(bot.notify_full_tp(symbol=symbol, total_pnl_usdt=closing_pnl))
-                            elif closing_pnl < -0.15:
+                            elif was_sl_loss:
                                 sl_val = last_exit_price or row.get("stop_loss") or "SL"
                                 root_cause = "Thị trường biến động quét râu nến qua vùng hỗ trợ/kháng cự 1H. Dừng lỗ kỷ luật giúp bảo vệ 98.5% NAV an toàn."
                                 asyncio.create_task(bot.notify_sl_hit(symbol=symbol, sl_price=sl_val, loss_usdt=abs(closing_pnl), root_cause=root_cause))
@@ -687,13 +811,58 @@ class ReconciliationEngine:
                                 valid_tp1_direction = (tp1_price > entry_p * Decimal("1.003")) if is_long else (tp1_price < entry_p * Decimal("0.997"))
                                 price_reached_tp1 = valid_tp1_direction and ((mark_p >= tp1_price if is_long else mark_p <= tp1_price) if mark_p > Decimal("0") else False)
 
-                            # 4. Breakeven Trigger Condition (TP1 filled OR price reached TP1 OR dynamic gain >= 1.6% to avoid 15M noise)
+                            # 4. Breakeven Trigger Condition
+                            # Default execution.strict_be_after_tp1_only=True triggers BE ONLY once TP1 is filled/reached,
+                            # unless R-multiple Soft Breakeven (soft_be_enabled=True, e.g. >= 0.60R) is enabled.
+                            exec_cfg = getattr(self.config, "execution", None)
+                            strict_be_after_tp1 = bool(
+                                getattr(exec_cfg, "strict_be_after_tp1_only", True)
+                            )
+                            soft_be_enabled = bool(getattr(exec_cfg, "soft_be_enabled", False))
+                            try:
+                                soft_be_r_mult = Decimal(str(getattr(exec_cfg, "soft_be_r_multiple", "0.60")))
+                            except Exception:
+                                soft_be_r_mult = Decimal("0.60")
+
+                            pos_age_hours = 0.0
+                            try:
+                                c_raw = str(row.get("created_at", "")).strip()
+                                if "T" not in c_raw and " " in c_raw:
+                                    c_raw = c_raw.replace(" ", "T", 1)
+                                created_dt = datetime.fromisoformat(c_raw.replace("Z", "+00:00"))
+                                if created_dt.tzinfo is None:
+                                    created_dt = created_dt.replace(tzinfo=timezone.utc)
+                                pos_age_hours = max(0.0, (datetime.now(timezone.utc) - created_dt.astimezone(timezone.utc)).total_seconds() / 3600.0)
+                            except Exception:
+                                pass
+
                             price_favorable_for_be = (mark_p >= entry_p * Decimal("1.003")) if is_long else (mark_p <= entry_p * Decimal("0.997"))
-                            dynamic_be_gain = price_gain_pct >= Decimal("1.6") and price_favorable_for_be
-                            should_activate_be = (tp1_filled or (price_reached_tp1 and price_favorable_for_be) or dynamic_be_gain)
+                            soft_be_triggered = False
+                            current_r_mult = Decimal("0")
+                            if soft_be_enabled and soft_be_r_mult > Decimal("0") and entry_p > Decimal("0") and mark_p > Decimal("0"):
+                                ref_sl_px = current_sl_px
+                                if ref_sl_px is None and (row.get("stop_loss") or row.get("sl_price")):
+                                    try:
+                                        ref_sl_px = Decimal(str(row.get("stop_loss") or row.get("sl_price")))
+                                    except Exception:
+                                        ref_sl_px = None
+                                if ref_sl_px is not None:
+                                    sl_dist = (entry_p - ref_sl_px) if is_long else (ref_sl_px - entry_p)
+                                    fav_move = (mark_p - entry_p) if is_long else (entry_p - mark_p)
+                                    if sl_dist > Decimal("0") and fav_move > Decimal("0"):
+                                        current_r_mult = fav_move / sl_dist
+                                        if current_r_mult >= soft_be_r_mult and price_favorable_for_be:
+                                            soft_be_triggered = True
+
+                            if strict_be_after_tp1:
+                                should_activate_be = bool(tp1_filled or (price_reached_tp1 and price_favorable_for_be) or soft_be_triggered)
+                            else:
+                                dynamic_be_gain = price_gain_pct >= Decimal("1.6") and price_favorable_for_be
+                                stale_momentum_be = (pos_age_hours >= 4.0 and price_gain_pct >= Decimal("0.8") and price_favorable_for_be)
+                                should_activate_be = (tp1_filled or (price_reached_tp1 and price_favorable_for_be) or soft_be_triggered or dynamic_be_gain or stale_momentum_be)
 
                             if not is_at_least_be and should_activate_be:
-                                validated_sig = build_validated_signal_from_row(row, self.config)
+                                validated_sig = self._build_signal_for_row(row)
                                 old_sl_id = current_algo_sl.client_order_id if current_algo_sl else None
                                 if not old_sl_id and active_sl_orders:
                                     old_sl_id = str(active_sl_orders[0].get("algoId") or active_sl_orders[0].get("clientAlgoId"))
@@ -710,25 +879,55 @@ class ReconciliationEngine:
                                     current_sl_px = be_res.trigger_price
                                     db_orders.append(be_res)
                                     report["breakeven_activated"] += 1
-                                    trigger_reason = f"TP1 ({tp1_price}) đã khớp" if tp1_filled else (f"Chạm giá TP1 ({tp1_price})" if price_reached_tp1 else f"Lợi nhuận đạt +{price_gain_pct:.2f}%")
+                                    trigger_reason = (
+                                        f"TP1 ({tp1_price}) đã khớp"
+                                        if tp1_filled
+                                        else (
+                                            f"Chạm giá TP1 ({tp1_price})"
+                                            if price_reached_tp1
+                                            else (
+                                                f"Đạt +{current_r_mult:.2f}R (Soft BE >= {soft_be_r_mult}R)"
+                                                if soft_be_triggered
+                                                else f"Lợi nhuận đạt +{price_gain_pct:.2f}%"
+                                            )
+                                        )
+                                    )
                                     report["discrepancies"].append(
                                         f"KÈO BẤT TỬ CHỦ ĐỘNG: {trigger_reason} cho {symbol}! Đã tự động dời SL về hòa vốn Entry ({entry_p}) + phí sàn!"
                                     )
                                     self.signal_repo.record_timeline_event(
                                         sig_id,
                                         "BREAKEVEN_SL_ACTIVATED",
-                                        f"Kèo Bất Tử Chủ Động: {trigger_reason}. Đã dời SL về Entry ({entry_p}) + phí sàn. Rủi ro = 0!",
+                                        f"Bảo vệ BE đã xác nhận: {trigger_reason}. SL mới tại Entry ({entry_p}) + phí sàn trên exchange.",
                                     )
                                     try:
                                         from services.alert_service import AlertLevel, AlertService
                                         AlertService.get_instance().add_alert(
                                             AlertLevel.INFO,
                                             f"🛡️ KÈO BẤT TỬ: {symbol}",
-                                            f"{trigger_reason}. Đã tự động dời SL về Entry ({entry_p}) + phí sàn. Lợi nhuận đã được khóa an toàn 100%!",
+                                            f"{trigger_reason}. Đã xác nhận SL mới tại Entry ({entry_p}) + phí sàn trên exchange; vẫn chịu rủi ro gap, phí và lỗi khớp.",
                                             "RECONCILIATION",
                                         )
                                     except Exception:
                                         pass
+                                    if soft_be_triggered:
+                                        try:
+                                            from telegram.dedicated_bot import get_dedicated_bot
+                                            bot = get_dedicated_bot()
+                                            if bot and getattr(bot, "is_configured", False):
+                                                unpnl_est = float((mark_p - entry_p) * abs(amt) if is_long else (entry_p - mark_p) * abs(amt))
+                                                asyncio.create_task(
+                                                    bot.notify_soft_be_hit(
+                                                        symbol=symbol,
+                                                        entry_price=float(entry_p),
+                                                        be_sl_price=float(current_sl_px) if current_sl_px else float(entry_p),
+                                                        r_multiple=float(current_r_mult) if current_r_mult > Decimal("0") else float(soft_be_r_mult),
+                                                        mark_price=float(mark_p),
+                                                        unpnl_usdt=unpnl_est,
+                                                    )
+                                                )
+                                        except Exception as e_tele_sbe:
+                                            logger.debug(f"SoftBE telegram alert failed: {e_tele_sbe}")
                                     await self._notify_slot_freed()
 
                             # 5. Multi-Tier Dynamic Profit-Locking & Trailing Engine
@@ -736,41 +935,44 @@ class ReconciliationEngine:
                             target_trail_px = None
                             trail_label = None
                             trail_desc = None
+                            allow_early_tiers = (not strict_be_after_tp1) or tp1_filled or is_at_least_be
+                            is_donchian = self._is_donchian_signal(sig_id)
 
-                            # Tier A: Unrealized Gain Multi-Tier Thresholds
-                            if price_gain_pct >= Decimal("10.0"):
-                                # ROE +100% to +350%: Lock in at least +6.0% profit above entry
-                                target_gain = Decimal("6.0")
-                                target_trail_px = entry_p * (Decimal("1.0") + target_gain / Decimal("100")) if is_long else entry_p * (Decimal("1.0") - target_gain / Decimal("100"))
-                                trail_label = "trail_p10"
-                                trail_desc = f"Lợi nhuận vượt bậc +{price_gain_pct:.2f}%: Đã khóa chặt +6.0% lợi nhuận"
-                            elif price_gain_pct >= Decimal("6.0"):
-                                # ROE +60% to +200%: Lock in at least +3.2% profit above entry
-                                target_gain = Decimal("3.2")
-                                target_trail_px = entry_p * (Decimal("1.0") + target_gain / Decimal("100")) if is_long else entry_p * (Decimal("1.0") - target_gain / Decimal("100"))
-                                trail_label = "trail_p6"
-                                trail_desc = f"Lợi nhuận tăng trưởng +{price_gain_pct:.2f}%: Đã khóa chặt +3.2% lợi nhuận"
-                            elif price_gain_pct >= Decimal("3.0"):
-                                # ROE +60% to +100%: Khóa chắc chắn +2.2% lợi nhuận (tiền tươi lớn)
-                                target_gain = Decimal("2.2")
-                                target_trail_px = entry_p * (Decimal("1.0") + target_gain / Decimal("100")) if is_long else entry_p * (Decimal("1.0") - target_gain / Decimal("100"))
-                                trail_label = "trail_p3"
-                                trail_desc = f"Lợi nhuận tích cực +{price_gain_pct:.2f}%: Đã khóa an toàn +2.2% lợi nhuận"
-                            elif price_gain_pct >= Decimal("2.0"):
-                                # ROE +40% to +60%: Khóa chắc chắn +1.4% lợi nhuận
-                                target_gain = Decimal("1.4")
-                                target_trail_px = entry_p * (Decimal("1.0") + target_gain / Decimal("100")) if is_long else entry_p * (Decimal("1.0") - target_gain / Decimal("100"))
-                                trail_label = "trail_p2"
-                                trail_desc = f"Lợi nhuận vững chắc +{price_gain_pct:.2f}%: Đã khóa an toàn +1.4% lợi nhuận"
-                            elif price_gain_pct >= Decimal("1.2"):
-                                # ROE +24% to +36%: Khóa chắc chắn +0.8% lợi nhuận (vượt trội hơn phí sàn)
-                                target_gain = Decimal("0.8")
-                                target_trail_px = entry_p * (Decimal("1.0") + target_gain / Decimal("100")) if is_long else entry_p * (Decimal("1.0") - target_gain / Decimal("100"))
-                                trail_label = "trail_p1_2"
-                                trail_desc = f"Lợi nhuận chớm đỉnh +{price_gain_pct:.2f}%: Đã khóa an toàn +0.8% lợi nhuận"
+                            # Tier A: Unrealized Gain Multi-Tier Thresholds (strictly gated by allow_early_tiers; skipped on Donchian so 4H Chandelier governs runner)
+                            if allow_early_tiers and not is_donchian:
+                                if price_gain_pct >= Decimal("10.0"):
+                                    # ROE +100% to +350%: Lock in at least +6.0% profit above entry
+                                    target_gain = Decimal("6.0")
+                                    target_trail_px = entry_p * (Decimal("1.0") + target_gain / Decimal("100")) if is_long else entry_p * (Decimal("1.0") - target_gain / Decimal("100"))
+                                    trail_label = "trail_p10"
+                                    trail_desc = f"Lợi nhuận vượt bậc +{price_gain_pct:.2f}%: Đã khóa chặt +6.0% lợi nhuận"
+                                elif price_gain_pct >= Decimal("6.0"):
+                                    # ROE +60% to +200%: Lock in at least +3.2% profit above entry
+                                    target_gain = Decimal("3.2")
+                                    target_trail_px = entry_p * (Decimal("1.0") + target_gain / Decimal("100")) if is_long else entry_p * (Decimal("1.0") - target_gain / Decimal("100"))
+                                    trail_label = "trail_p6"
+                                    trail_desc = f"Lợi nhuận tăng trưởng +{price_gain_pct:.2f}%: Đã khóa chặt +3.2% lợi nhuận"
+                                elif price_gain_pct >= Decimal("3.0"):
+                                    # ROE +60% to +100%: Khóa chắc chắn +2.2% lợi nhuận (tiền tươi lớn)
+                                    target_gain = Decimal("2.2")
+                                    target_trail_px = entry_p * (Decimal("1.0") + target_gain / Decimal("100")) if is_long else entry_p * (Decimal("1.0") - target_gain / Decimal("100"))
+                                    trail_label = "trail_p3"
+                                    trail_desc = f"Lợi nhuận tích cực +{price_gain_pct:.2f}%: Đã khóa an toàn +2.2% lợi nhuận"
+                                elif price_gain_pct >= Decimal("2.0"):
+                                    # ROE +40% to +60%: Khóa chắc chắn +1.4% lợi nhuận
+                                    target_gain = Decimal("1.4")
+                                    target_trail_px = entry_p * (Decimal("1.0") + target_gain / Decimal("100")) if is_long else entry_p * (Decimal("1.0") - target_gain / Decimal("100"))
+                                    trail_label = "trail_p2"
+                                    trail_desc = f"Lợi nhuận vững chắc +{price_gain_pct:.2f}%: Đã khóa an toàn +1.4% lợi nhuận"
+                                elif price_gain_pct >= Decimal("1.2"):
+                                    # ROE +24% to +36%: Khóa chắc chắn +0.8% lợi nhuận (vượt trội hơn phí sàn)
+                                    target_gain = Decimal("0.8")
+                                    target_trail_px = entry_p * (Decimal("1.0") + target_gain / Decimal("100")) if is_long else entry_p * (Decimal("1.0") - target_gain / Decimal("100"))
+                                    trail_label = "trail_p1_2"
+                                    trail_desc = f"Lợi nhuận chớm đỉnh +{price_gain_pct:.2f}%: Đã khóa an toàn +0.8% lợi nhuận"
 
                             # Tier B: TP2 Hit Trailing Lock (Locks TP1 price on remaining volume)
-                            if len(tps_raw) >= 2:
+                            if len(tps_raw) >= 2 and not is_donchian:
                                 tp1_price = Decimal(str(tps_raw[0]))
                                 tp2_price = Decimal(str(tps_raw[1]))
                                 tp2_orders = [
@@ -802,9 +1004,9 @@ class ReconciliationEngine:
                                         trail_label = "trail_tp1"
                                         trail_desc = f"TP2 ({tp2_price}) đã khớp: Đã dời SL lên mức giá TP1 ({tp1_price})"
 
-                            # Tier C: Moonbag Trailing Take-Profit (Gồng lãi cho phần volume còn lại)
+                            # Tier C: Moonbag Trailing Take-Profit (Gồng lãi cho phần volume còn lại; gated by allow_early_tiers & skipped on Donchian)
                             has_moon_or_tp1 = any(o.client_order_id.startswith("trail_") for o in db_orders)
-                            if (has_moon_or_tp1 or price_gain_pct >= Decimal("6.0")) and mark_p > Decimal("0") and len(tps_raw) >= 2:
+                            if allow_early_tiers and not is_donchian and (has_moon_or_tp1 or price_gain_pct >= Decimal("6.0")) and mark_p > Decimal("0") and len(tps_raw) >= 2:
                                 tp2_price = Decimal(str(tps_raw[1]))
                                 ref_sl = current_sl_px or (entry_p if is_at_least_be else Decimal("0"))
 
@@ -852,7 +1054,7 @@ class ReconciliationEngine:
                                     if not old_sl_id and active_sl_orders:
                                         old_sl_id = str(active_sl_orders[0].get("algoId") or active_sl_orders[0].get("clientAlgoId"))
 
-                                    validated_sig = build_validated_signal_from_row(row, self.config)
+                                    validated_sig = self._build_signal_for_row(row)
                                     trail_res = await self.order_manager.move_sl_to_trailing_price(
                                         signal=validated_sig,
                                         position_qty=abs(amt),
@@ -861,6 +1063,9 @@ class ReconciliationEngine:
                                         label=trail_label or "trail",
                                     )
                                     if trail_res:
+                                        current_algo_sl = trail_res
+                                        current_sl_px = trail_res.trigger_price
+                                        db_orders.append(trail_res)
                                         report["discrepancies"].append(
                                             f"KHÓA LÃI TỰ ĐỘNG: {symbol} -> {trail_desc} (SL mới: {target_trail_px})!"
                                         )
@@ -870,10 +1075,58 @@ class ReconciliationEngine:
                                             f"Khóa Lãi Tự Động: {trail_desc} (SL mới: {target_trail_px})",
                                         )
 
+                            # 6b. 4H Chandelier Trailing (4.0 * ATR4) for Donchian20 breakout runners after TP1 fills
+                            if tp1_filled and mark_p > Decimal("0") and is_donchian:
+                                now_ch = time.time()
+                                if not hasattr(self, "_chandelier_cache"):
+                                    self._chandelier_cache = {}
+                                ch_entry = self._chandelier_cache.get(symbol)
+                                if not ch_entry or (now_ch - ch_entry[0] > 900.0):
+                                    try:
+                                        k4 = await self.client._request(
+                                            "GET", "/fapi/v1/klines",
+                                            params={"symbol": symbol, "interval": "4h", "limit": 60},
+                                            signed=False,
+                                        )
+                                        now_ms = int(time.time() * 1000)
+                                        closed4 = [k for k in (k4 or []) if len(k) < 7 or int(k[6] or 0) <= 1_000_000_000_000 or int(k[6]) <= now_ms]
+                                        if len(closed4) >= 22:
+                                            h4 = [float(k[2]) for k in closed4]
+                                            l4 = [float(k[3]) for k in closed4]
+                                            c4 = [float(k[4]) for k in closed4]
+                                            trs = [max(h4[i] - l4[i], abs(h4[i] - c4[i - 1]), abs(l4[i] - c4[i - 1])) for i in range(1, len(c4))]
+                                            atr4 = sum(trs[-14:]) / 14.0 if len(trs) >= 14 else 0.0
+                                            if atr4 > 0:
+                                                ch_long = Decimal(str(max(h4[-20:]) - 4.0 * atr4))
+                                                ch_short = Decimal(str(min(l4[-20:]) + 4.0 * atr4))
+                                                self._chandelier_cache[symbol] = (now_ch, ch_long, ch_short)
+                                    except Exception:
+                                        pass
+                                ch_entry = self._chandelier_cache.get(symbol)
+                                if ch_entry:
+                                    ch_px = ch_entry[1] if is_long else ch_entry[2]
+                                    ch_better = (current_sl_px is None) or ((ch_px > current_sl_px * Decimal("1.0005")) if is_long else (ch_px < current_sl_px * Decimal("0.9995")))
+                                    ch_safe = (entry_p < ch_px <= mark_p * Decimal("0.995")) if is_long else (entry_p > ch_px >= mark_p * Decimal("1.005"))
+                                    if ch_better and ch_safe:
+                                        old_sl_id = current_algo_sl.client_order_id if current_algo_sl else (str(active_sl_orders[0].get("algoId") or active_sl_orders[0].get("clientAlgoId")) if active_sl_orders else None)
+                                        validated_sig = self._build_signal_for_row(row)
+                                        ch_res = await self.order_manager.move_sl_to_trailing_price(
+                                            signal=validated_sig,
+                                            position_qty=abs(amt),
+                                            target_price=ch_px,
+                                            existing_sl_algo_id=old_sl_id,
+                                            label="trail_ch4",
+                                        )
+                                        if ch_res:
+                                            current_algo_sl = ch_res
+                                            current_sl_px = ch_res.trigger_price
+                                            db_orders.append(ch_res)
+                                            report["discrepancies"].append(f"DONCHIAN CHANDELIER 4H: Dời SL {symbol} -> {ch_res.trigger_price}")
+
                             # 7. Active Position Structure & Adverse News Invalidation Guard (Cắt Lỗ Sớm Chủ Động)
-                            # Nếu vị thế đang lỗ (chưa chạm TP1) và cự ly lỗ từ -0.8% trở lên:
-                            # Không để vị thế bleed đến tận điểm SL nguy hiểm nếu cấu trúc 1H đã bị bẻ gãy!
-                            if not tp1_filled and not is_at_least_be and price_gain_pct <= Decimal("-0.8"):
+                            # Disabled for AI Quant 2H/4H swings or when early_invalidation_cut_enabled=False (CHAMP_3SL_CLEAN).
+                            early_cut_on = bool(getattr(getattr(self.config, "execution", None), "early_invalidation_cut_enabled", True))
+                            if early_cut_on and not tp1_filled and not is_at_least_be and price_gain_pct <= Decimal("-0.8"):
                                 is_invalidated, invalid_reason = await self._check_structural_invalidation(
                                     symbol=symbol,
                                     is_long=is_long,
@@ -897,6 +1150,30 @@ class ReconciliationEngine:
                                             f"CẮT LỖ SỚM CHỦ ĐỘNG: {symbol} đã bẻ gãy cấu trúc ({invalid_reason}). Đã đóng vị thế bảo toàn vốn!"
                                         )
                                         continue
+
+                            # 8. Stale Position Time-Stop (Thoát lệnh ù lì quá X giờ chưa chạm TP1)
+                            try:
+                                stale_timeout_h = float(getattr(exec_cfg, "stale_position_timeout_hours", 0.0) or 0.0)
+                            except Exception:
+                                stale_timeout_h = 0.0
+                            if stale_timeout_h > 0.0 and not tp1_filled and pos_age_hours >= stale_timeout_h:
+                                time_reason = f"TIME_STOP ({pos_age_hours:.1f}h >= {stale_timeout_h:.0f}h chưa chạm TP1)"
+                                logger.info(f"⏱️ {symbol}: {time_reason}. Đóng vị thế giải phóng slot vốn!")
+                                time_cut_ok = await self._execute_early_invalidation_close(
+                                    symbol=symbol,
+                                    quantity=abs(amt),
+                                    is_long=is_long,
+                                    signal_id=sig_id,
+                                    entry_p=entry_p,
+                                    mark_p=mark_p,
+                                    loss_pct=float(price_gain_pct),
+                                    reason=time_reason,
+                                )
+                                if time_cut_ok:
+                                    report["discrepancies"].append(
+                                        f"TIME-STOP {stale_timeout_h:.0f}H: {symbol} mở {pos_age_hours:.1f}h chưa chạm TP1, đã đóng giải phóng vốn!"
+                                    )
+                                    continue
                         except Exception as ex_be:
                             report["discrepancies"].append(f"Lỗi kiểm tra Breakeven / Khóa lãi cho {symbol}: {ex_be}")
 
@@ -910,10 +1187,11 @@ class ReconciliationEngine:
             if abs(amt) > Decimal("0") and pos_sym not in checked_symbols:
                 # Bỏ qua nếu đã có tín hiệu cho symbol này được tạo trong 2 phút gần nhất (đang trong quá trình khớp lệnh)
                 try:
+                    two_min_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
                     with self.signal_repo.db.get_connection() as conn:
                         recent_row = conn.execute(
-                            "SELECT signal_id FROM signals WHERE symbol = ? AND created_at > datetime('now', '-2 minutes')",
-                            (pos_sym,)
+                            "SELECT signal_id FROM signals WHERE symbol = ? AND created_at > ?",
+                            (pos_sym, two_min_cutoff)
                         ).fetchone()
                         if recent_row:
                             continue
@@ -1230,44 +1508,84 @@ class ReconciliationEngine:
                         pass
 
             # 4. Cập nhật SQLite (cả signal và orders)
+            import re as _re
+            is_time_stop = str(reason or "").upper().startswith("TIME_STOP")
+            signed_pnl_usdt = float((mark_p - entry_p) * quantity if is_long else (entry_p - mark_p) * quantity)
+            exec_cfg = getattr(self.config, "execution", None)
+            default_ts_h = float(getattr(exec_cfg, "stale_position_timeout_hours", 24.0) or 24.0)
+            age_h = default_ts_h
+            timeout_h = default_ts_h
+            if is_time_stop:
+                m_ts = _re.search(r"(\d+(?:\.\d+)?)h\s*>=\s*(\d+(?:\.\d+)?)h", str(reason or ""))
+                if m_ts:
+                    age_h = float(m_ts.group(1))
+                    timeout_h = float(m_ts.group(2))
+
             self.order_repo.cancel_open_orders_for_signal(signal_id)
             self.signal_repo.update_signal_state(
                 signal_id,
                 SignalState.CLOSED,
-                reason=f"EARLY_INVALIDATION_CUT: {reason}",
+                reason=f"{'TIME_STOP_24H' if is_time_stop else 'EARLY_INVALIDATION_CUT'}: {reason}",
             )
-            self.signal_repo.record_timeline_event(
-                signal_id,
-                "EARLY_INVALIDATION_CUT",
-                f"Cắt Lỗ Sớm Chủ Động: {reason}. Giá thoát: {mark_p} (Âm: {loss_pct:.2f}%). Tiết kiệm ~70% vốn dự phòng!",
-            )
+            if is_time_stop:
+                self.signal_repo.record_timeline_event(
+                    signal_id,
+                    "TIME_STOP_24H",
+                    f"Time-Stop {timeout_h:.0f}h: {reason}. Giá đóng: {mark_p} ({signed_pnl_usdt:+.2f} USDT | {loss_pct:+.2f}%).",
+                )
+            else:
+                self.signal_repo.record_timeline_event(
+                    signal_id,
+                    "EARLY_INVALIDATION_CUT",
+                    f"Cắt Lỗ Sớm Chủ Động: {reason}. Giá thoát: {mark_p} (Âm: {loss_pct:.2f}%). Tiết kiệm ~70% vốn dự phòng!",
+                )
 
             # 5. Bắn thông báo Telegram
             try:
                 from telegram.dedicated_bot import get_dedicated_bot
                 bot = get_dedicated_bot()
-                if bot and bot.is_configured:
-                    loss_usdt = float(abs(mark_p - entry_p) * quantity)
-                    asyncio.create_task(
-                        bot.notify_early_cut(
-                            symbol=symbol,
-                            exit_price=float(mark_p),
-                            loss_pct=loss_pct,
-                            loss_usdt=loss_usdt,
-                            root_cause=reason,
+                if bot and getattr(bot, "is_configured", False):
+                    if is_time_stop:
+                        asyncio.create_task(
+                            bot.notify_time_stop_24h(
+                                symbol=symbol,
+                                exit_price=float(mark_p),
+                                pnl_pct=loss_pct,
+                                pnl_usdt=signed_pnl_usdt,
+                                age_hours=age_h,
+                                timeout_hours=timeout_h,
+                            )
                         )
-                    )
+                    else:
+                        loss_usdt = float(abs(mark_p - entry_p) * quantity)
+                        asyncio.create_task(
+                            bot.notify_early_cut(
+                                symbol=symbol,
+                                exit_price=float(mark_p),
+                                loss_pct=loss_pct,
+                                loss_usdt=loss_usdt,
+                                root_cause=reason,
+                            )
+                        )
             except Exception as e_tele:
-                logger.debug(f"Early cut telegram alert failed: {e_tele}")
+                logger.debug(f"Early/Time-Stop telegram alert failed: {e_tele}")
 
             try:
                 from services.alert_service import AlertLevel, AlertService
-                AlertService.get_instance().add_alert(
-                    AlertLevel.WARNING,
-                    f"⚠️ CẮT LỖ SỚM CHỦ ĐỘNG: {symbol}",
-                    f"{reason}. Thoát vị thế @ {mark_p} ({loss_pct:.2f}%) thay vì đợi chạm full SL.",
-                    "RECONCILIATION",
-                )
+                if is_time_stop:
+                    AlertService.get_instance().add_alert(
+                        AlertLevel.INFO,
+                        f"⏱️ TIME-STOP {timeout_h:.0f}H: {symbol}",
+                        f"{reason}. Đóng vị thế @ {mark_p} ({signed_pnl_usdt:+.2f} USDT / {loss_pct:+.2f}%) giải phóng slot vốn.",
+                        "RECONCILIATION",
+                    )
+                else:
+                    AlertService.get_instance().add_alert(
+                        AlertLevel.WARNING,
+                        f"⚠️ CẮT LỖ SỚM CHỦ ĐỘNG: {symbol}",
+                        f"{reason}. Thoát vị thế @ {mark_p} ({loss_pct:.2f}%) thay vì đợi chạm full SL.",
+                        "RECONCILIATION",
+                    )
             except Exception:
                 pass
 
@@ -1389,7 +1707,7 @@ class ReconciliationEngine:
             self._last_stats_sync_ts = now_ts
             try:
                 from services.stats_service import StatsService
-                await StatsService(self.db).sync_binance_income(self.client, days_back=1)
+                await StatsService(self.db, self.config).sync_binance_income(self.client, days_back=1)
             except Exception as e_sync:
                 logger.debug(f"Basket guard periodic stats sync: {e_sync}")
 
@@ -1541,3 +1859,205 @@ class ReconciliationEngine:
             # Không phát thông báo giải phóng slot nếu vừa chốt do đạt chỉ tiêu ngày để tránh mở lệnh mới ngay lập tức
             if trigger_type != "DAILY_TARGET_LOCK":
                 await self._notify_slot_freed()
+
+    async def _apply_emergency_shock_defense(
+        self,
+        active_rows: List[Any],
+        positions_map: Dict[str, Any],
+        all_open_orders: List[Dict[str, Any]],
+        all_open_algos: List[Dict[str, Any]],
+        report: Dict[str, Any],
+    ) -> set[str]:
+        """
+        Emergency Shock & Black-Swan Defense:
+        - When >= 4.5-sigma VOLATILITY_HALT or macro crisis news is active:
+          1) Cancels all pending ENTRY_PENDING LIMIT orders immediately.
+          2) Market-closes exposed losing pre-TP1 open positions (protects capital without cutting profitable/BE runners).
+        - When a per-symbol BLACK_SWAN (delist/hack/exploit) triggers:
+          Cancels pending entries and immediately market-closes any open position on that symbol.
+        """
+        handled_signals: set[str] = set()
+        if not active_rows:
+            return handled_signals
+        if not bool(getattr(getattr(self.config, "execution", None), "emergency_shock_defense_enabled", True)):
+            return handled_signals
+
+        shield = self.regime_shield
+        if shield is None:
+            try:
+                from risk.market_regime_shield import global_market_regime_shield
+                shield = global_market_regime_shield
+            except Exception:
+                shield = None
+
+        sys_halt = False
+        sys_reason = ""
+        if shield is not None:
+            try:
+                sys_halt, sys_reason = shield.is_volatility_halt_active()
+            except Exception:
+                sys_halt, sys_reason = False, ""
+
+        guardian = self.news_guardian
+        allow_news_poll = (guardian is not None) or (
+            not os.environ.get("PYTEST_CURRENT_TEST")
+            and (time.time() - getattr(self, "_last_shock_news_poll_ts", 0.0) >= 120.0)
+        )
+        per_symbol_black_swan: Dict[str, str] = {}
+
+        if allow_news_poll:
+            if guardian is None:
+                try:
+                    from services.market_sentiment_news_guardian import MarketSentimentNewsGuardian
+                    guardian = MarketSentimentNewsGuardian(config=self.config)
+                    self.news_guardian = guardian
+                except Exception:
+                    guardian = None
+            if guardian is not None:
+                self._last_shock_news_poll_ts = time.time()
+                try:
+                    if not sys_halt:
+                        macro_halt, macro_reason = await guardian.assess_emergency_macro_halt()
+                        if macro_halt:
+                            sys_halt = True
+                            sys_reason = macro_reason
+                            if shield is not None:
+                                shield.activate_volatility_halt(macro_reason, duration_seconds=7200)
+                except Exception:
+                    pass
+
+                # Check active symbols for symbol-specific Black-Swan headlines (delist, hack, exploit)
+                seen_syms = set()
+                for r in active_rows:
+                    row_d = dict(r)
+                    sym = row_d.get("symbol")
+                    if not sym or sym in seen_syms:
+                        continue
+                    seen_syms.add(sym)
+                    try:
+                        side_str = str(row_d.get("side", "LONG")).upper()
+                        res = await guardian.analyze_symbol_sentiment(sym, side_str)
+                        if getattr(res.verdict, "value", str(res.verdict)) == "REJECTED_BLACK_SWAN":
+                            per_symbol_black_swan[sym] = "; ".join(res.reasons[:2]) or f"BLACK_SWAN_VETO ({sym})"
+                    except Exception:
+                        pass
+
+        if not sys_halt and not per_symbol_black_swan:
+            return handled_signals
+
+        for r in active_rows:
+            row = dict(r)
+            sig_id = row["signal_id"]
+            symbol = row["symbol"]
+            state = row["state"]
+            is_black_swan = symbol in per_symbol_black_swan
+            reason = per_symbol_black_swan[symbol] if is_black_swan else sys_reason
+            if not reason:
+                continue
+
+            pos = positions_map.get(symbol)
+            amt = Decimal(str(pos.get("positionAmt", "0"))) if pos else Decimal("0")
+            entry_p = Decimal(str(pos.get("entryPrice", "0"))) if pos else Decimal("0")
+            mark_p = Decimal(str(pos.get("markPrice", "0"))) if pos else Decimal("0")
+
+            # 1) Cancel unfilled ENTRY_PENDING orders immediately so crash wicks don't fill stale limits
+            if state == "ENTRY_PENDING" and amt == Decimal("0"):
+                try:
+                    if self.order_manager:
+                        await self.order_manager.cancel_pending_entries_for_signal(sig_id, symbol)
+                    else:
+                        for o in (all_open_orders or []):
+                            if o.get("symbol") == symbol and not o.get("reduceOnly"):
+                                cid = o.get("clientOrderId")
+                                if cid:
+                                    try:
+                                        await self.client.cancel_standard_order(symbol, cid)
+                                    except Exception:
+                                        pass
+                    self.order_repo.cancel_open_orders_for_signal(sig_id)
+                    self.signal_repo.update_signal_state(
+                        sig_id,
+                        SignalState.CLOSED,
+                        reason=f"SHOCK_HALT_CANCEL: {reason}",
+                    )
+                    self.signal_repo.record_timeline_event(
+                        sig_id,
+                        "EMERGENCY_SHOCK_CANCEL",
+                        f"Hủy lệnh LIMIT chờ khớp khẩn cấp do biến động/tin sốc ({reason}).",
+                    )
+                    report["orphaned_cleaned"] += 1
+                    report["shock_cancelled_pending"] += 1
+                    report["discrepancies"].append(
+                        f"[SHOCK_DEFENSE] Đã hủy lệnh chờ {symbol} ({sig_id}): {reason}"
+                    )
+                    handled_signals.add(sig_id)
+                except Exception as exc_cxl:
+                    logger.warning(f"[SHOCK_DEFENSE] Lỗi hủy entry chờ {symbol}: {exc_cxl}")
+                continue
+
+            # 2) Close running open positions exposed to Black-Swan or adverse pre-TP1 Shock
+            if amt != Decimal("0") and state in ("OPEN_PROTECTED", "PARTIALLY_FILLED", "EXITING"):
+                entries_raw = json.loads(row.get("entries_json") or "[]")
+                if entries_raw and entry_p > Decimal("0"):
+                    try:
+                        sig_entries = [Decimal(str(e)) for e in entries_raw]
+                        if entry_p < min(sig_entries) * Decimal("0.85") or entry_p > max(sig_entries) * Decimal("1.15"):
+                            continue
+                    except Exception:
+                        pass
+
+                is_long = amt > Decimal("0")
+                if not is_black_swan:
+                    keep_with_sl = bool(
+                        getattr(getattr(self.config, "execution", None), "shock_defense_keep_sl_positions", False)
+                    )
+                    active_sl_px = next(
+                        (
+                            Decimal(str(a.get("triggerPrice") or a.get("stopPrice")))
+                            for a in (all_open_algos or [])
+                            if a.get("symbol") == symbol and (a.get("triggerPrice") or a.get("stopPrice"))
+                        ),
+                        None,
+                    )
+                    if keep_with_sl and active_sl_px is not None:
+                        # CHAMP_3SL_CLEAN KEEP_WITH_SL: Keep SL-protected open positions untouched while pending limits & new entries stay halted.
+                        continue
+
+                    # Legacy systemic volatility halt: only cut vulnerable pre-TP1 losing positions
+                    db_orders = self.order_repo.get_orders_for_signal(sig_id)
+                    tp1_filled = any(
+                        o.status == "FILLED" and "tp_" in o.client_order_id and ("_1_" in o.client_order_id or o.client_order_id.endswith("_1"))
+                        for o in db_orders
+                    )
+                    has_be_order = any(
+                        o.client_order_id.startswith("be_") and o.status in ("NEW", "PARTIALLY_FILLED")
+                        for o in db_orders
+                    )
+                    sl_at_be = (
+                        active_sl_px is not None
+                        and entry_p > Decimal("0")
+                        and ((active_sl_px >= entry_p * Decimal("1.001")) if is_long else (active_sl_px <= entry_p * Decimal("0.999")))
+                    )
+                    if tp1_filled or has_be_order or sl_at_be:
+                        continue
+                    if entry_p > Decimal("0") and mark_p > Decimal("0"):
+                        gain = ((mark_p - entry_p) / entry_p) if is_long else ((entry_p - mark_p) / entry_p)
+                        if gain >= Decimal("0"):
+                            continue
+
+                closed = await self._close_bot_position_for_basket_guard(
+                    symbol,
+                    pos,
+                    f"SHOCK_EMERGENCY_CUT: {reason}",
+                )
+                if closed:
+                    positions_map.pop(symbol, None)
+                    handled_signals.add(sig_id)
+                    report["shock_positions_closed"] += 1
+                    report["discrepancies"].append(
+                        f"[SHOCK_DEFENSE] Đã đóng khẩn cấp vị thế {symbol} ({sig_id}): {reason}"
+                    )
+
+        if report.get("shock_cancelled_pending") or report.get("shock_positions_closed"):
+            await self._notify_slot_freed()
+        return handled_signals

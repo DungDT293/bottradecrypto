@@ -75,6 +75,7 @@ def create_api_router(
             "SYSTEM",
         )
     signal_repo = SignalRepository(db)
+    global_signal_queue_service.attach_database(db)
     order_repo = OrderRepository(db)
     parser = SignalParser()
     last_income_sync: Dict[str, float] = {"time": 0.0}
@@ -82,6 +83,7 @@ def create_api_router(
     update_parser = ChannelUpdateParser()
 
     binance_client = BinanceFuturesClient(config)
+    binance_client.db = db
     pos_manager = PositionManager(binance_client, signal_repo)
     risk_engine = RiskEngine(config)
     order_manager = OrderManager(
