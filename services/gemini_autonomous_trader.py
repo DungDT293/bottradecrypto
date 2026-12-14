@@ -16,23 +16,34 @@ from config.config import AppConfig
 from core.enums import MarginMode, OrderSide, OrderType, PositionSide, SignalState
 from core.models import SourceMetadata, ValidatedSignal
 from services.quantum_ai_engine import (
+    apply_cross_sectional_breadth,
+    apply_cross_sectional_rs_ranks,
+    apply_soft_oi_telemetry,
     calculate_rsi_series,
     calculate_stoch_rsi,
     calculate_bollinger_bands,
+    compute_1d_bundle,
+    compute_2h_bundle,
+    compute_4h_bundle,
+    compute_btc_vol_target_multiplier,
     detect_divergence,
     detect_liquidity_sweep,
     detect_order_block,
+    fetch_funding_history_zscore,
+    fetch_funding_rates_map,
+    fetch_oi_24h_change_pct,
+    filter_closed_klines,
 )
 
 logger = logging.getLogger("gemini_trader")
 from services.gemini_key_rotator import GeminiKeyRotator
 
 DEFAULT_WATCHLIST = [
-    "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "AVAXUSDT",
-    "LINKUSDT", "SUIUSDT", "NEARUSDT", "PEPEUSDT", "APTUSDT", "FETUSDT", "TAOUSDT", "RENDERUSDT",
-    "WIFUSDT", "SHIBUSDT", "ARBUSDT", "OPUSDT", "TIAUSDT", "INJUSDT", "SEIUSDT", "DOTUSDT",
-    "ATOMUSDT", "LTCUSDT", "BCHUSDT", "UNIUSDT", "AAVEUSDT", "FILUSDT", "FTMUSDT", "ORDIUSDT",
-    "BONKUSDT", "FLOKIUSDT", "ENAUSDT",
+    "AAVEUSDT", "ADAUSDT", "APTUSDT", "ARBUSDT", "ATOMUSDT", "AVAXUSDT",
+    "BCHUSDT", "BNBUSDT", "BTCUSDT", "DOGEUSDT", "DOTUSDT", "ETCUSDT",
+    "ETHUSDT", "FETUSDT", "FILUSDT", "INJUSDT", "LINKUSDT", "LTCUSDT",
+    "NEARUSDT", "OPUSDT", "SOLUSDT", "SUIUSDT", "TRXUSDT", "UNIUSDT",
+    "XMRUSDT", "XRPUSDT", "ZECUSDT",
 ]
 
 def calculate_ema(prices: List[float], period: int) -> float:
@@ -102,6 +113,9 @@ class GeminiAutonomousTrader:
         self.client = binance_client
         self.order_manager = order_manager
         self.risk_engine = risk_engine
+        if signal_repo is None and db is not None:
+            from storage.database import SignalRepository
+            signal_repo = SignalRepository(db)
         self.signal_repo = signal_repo
         self.db = db
         self._entry_enabled_provider = entry_enabled_provider
@@ -161,8 +175,93 @@ class GeminiAutonomousTrader:
         self.symbol_last_closed: Dict[str, float] = {}
         self.symbol_last_was_loss: Dict[str, bool] = {}
         self.last_trade_opened_at: float = self._get_last_trade_from_db()
+        self._last_btc_klines_4h: Optional[List[Any]] = None
+        self._last_btc_vol_mult: float = 1.0
+        self._peak_equity: Decimal = Decimal("0")
+        self._ai_msg_seq: int = 0
+        self._donchian_attempted_bar_ms: Dict[str, int] = {}
         if hasattr(self, "council_arbiter") and self.council_arbiter:
             self.council_arbiter.last_trade_opened_at = self.last_trade_opened_at
+
+    def _next_ai_msg_id(self) -> int:
+        """Generates a strictly monotonic integer message_id to prevent SQLite UNIQUE collisions."""
+        self._ai_msg_seq += 1
+        return int(time.time() * 1000) * 100 + (self._ai_msg_seq % 100)
+
+    def _get_smooth_dd_multiplier(self, current_equity: Decimal) -> Decimal:
+        """
+        Total-Equity Smooth Drawdown Throttle (6%..22% -> 1.0..0.45) with persisted peak_equity.
+        """
+        exec_cfg = getattr(self.config, "execution", None)
+        if not bool(getattr(exec_cfg, "smooth_dd_throttle_enabled", False)) or current_equity <= Decimal("0"):
+            return Decimal("1.0")
+        peak = max(self._peak_equity, current_equity)
+        if self.db and hasattr(self.db, "get_runtime_state"):
+            try:
+                saved = self.db.get_runtime_state("peak_equity")
+                if saved:
+                    peak = max(peak, Decimal(saved))
+            except Exception:
+                pass
+        self._peak_equity = peak
+        if self.db and hasattr(self.db, "set_runtime_state"):
+            try:
+                self.db.set_runtime_state("peak_equity", str(peak))
+            except Exception:
+                pass
+        if peak <= Decimal("0"):
+            return Decimal("1.0")
+        dd = float((peak - current_equity) / peak)
+        if dd <= 0.06:
+            return Decimal("1.0")
+        if dd >= 0.22:
+            return Decimal("0.45")
+        mult = 1.0 - ((dd - 0.06) / 0.16) * 0.55
+        return Decimal(str(round(max(0.45, min(1.0, mult)), 4)))
+
+    @staticmethod
+    def _parse_utc_ts(raw_val: Any) -> float:
+        """Parses SQLite naive UTC or timezone-aware ISO timestamps strictly as UTC epoch seconds."""
+        if not raw_val:
+            return 0.0
+        text = str(raw_val).strip()
+        if "T" not in text and " " in text:
+            text = text.replace(" ", "T", 1)
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).timestamp()
+
+    def _count_active_donchian_slots(self, active_syms: set) -> int:
+        """Counts open positions / pending limits belonging to DONCHIAN_20_4H_BREAKOUT."""
+        if not active_syms or not self.db:
+            return 0
+        try:
+            with self.db.get_connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT s.signal_id, s.symbol
+                    FROM signals s
+                    WHERE s.state IN ('ENTRY_PENDING', 'PARTIALLY_FILLED', 'OPEN_PROTECTED', 'EXITING')
+                    """
+                ).fetchall()
+                don_syms = set()
+                for sig_id, sym in rows:
+                    sym_u = str(sym or "").upper()
+                    if sym_u not in active_syms or sym_u in don_syms:
+                        continue
+                    tl = conn.execute(
+                        "SELECT description, payload_json FROM signal_timeline WHERE signal_id = ?",
+                        (sig_id,),
+                    ).fetchall()
+                    if any(
+                        "DONCHIAN" in str(d or "").upper() or "DONCHIAN" in str(p or "").upper()
+                        for d, p in tl
+                    ):
+                        don_syms.add(sym_u)
+                return len(don_syms)
+        except Exception:
+            return 0
 
     def _get_last_closed_info_from_db(self, symbol: str) -> Tuple[float, bool]:
         """Truy vấn thời điểm đóng vị thế và kết quả (lỗ/stop-loss hay không) từ Database."""
@@ -177,10 +276,10 @@ class GeminiAutonomousTrader:
                 )
                 row = cursor.fetchone()
                 if row and row[0]:
-                    dt = datetime.fromisoformat(str(row[0]).replace("Z", "+00:00"))
+                    ts = self._parse_utc_ts(row[0])
                     reason = str(row[1] or "").upper()
                     was_loss = any(k in reason for k in ("STOP_LOSS", "SL", "LOSS", "EARLY", "CUT", "INVALIDATION"))
-                    return dt.timestamp(), was_loss
+                    return ts, was_loss
         except Exception as e:
             logger.debug(f"Error querying last closed from DB for {symbol}: {e}")
         return 0.0, False
@@ -201,8 +300,7 @@ class GeminiAutonomousTrader:
                 )
                 row = cursor.fetchone()
                 if row and row[0]:
-                    dt = datetime.fromisoformat(str(row[0]).replace("Z", "+00:00"))
-                    return dt.timestamp()
+                    return self._parse_utc_ts(row[0])
         except Exception as e:
             logger.debug(f"Error querying last trade from DB: {e}")
         return 0.0
@@ -306,6 +404,21 @@ class GeminiAutonomousTrader:
             except Exception as e_cd:
                 logger.debug(f"Daily profit target alert check: {e_cd}")
 
+        # Statistical Edge Decay Stop (Rolling sample HAC check - Lead Quant Auditor directive)
+        if hasattr(self, "risk_engine") and self.db and hasattr(self.db, "get_connection"):
+            try:
+                with self.db.get_connection() as conn:
+                    pnl_rows = conn.execute(
+                        "SELECT net_pnl FROM daily_pnl ORDER BY date_str DESC LIMIT 50"
+                    ).fetchall()
+                    if len(pnl_rows) >= 30:
+                        daily_pnls = [float(r["net_pnl"]) for r in pnl_rows]
+                        decay_eval = self.risk_engine.evaluate_statistical_edge_decay(daily_pnls, min_sample_size=30)
+                        if decay_eval.get("is_decayed"):
+                            return f"STATISTICAL_EDGE_DECAY: {decay_eval.get('reason')}"
+            except Exception as e_decay:
+                logger.debug(f"Statistical edge decay check: {e_decay}")
+
         return None
 
     def _setup_is_current(self, setup: Dict[str, Any]) -> bool:
@@ -361,6 +474,15 @@ class GeminiAutonomousTrader:
         if ema50 > 0 and abs(p - ema50) / ema50 <= 0.015:
             return True
 
+        # Condition 2b: Trending 4H Pullback candidate near EMA20 / 4H EMA20 (0.35% - 2.6% extension)
+        trend_4h = snapshot.get("trend_4h", "CHOPPY")
+        ema20 = snapshot.get("ema20", 0.0)
+        ema_4h_20 = snapshot.get("ema_4h_20", 0.0)
+        if trend_4h in ("BULLISH", "BEARISH") and p > 0:
+            for lvl in (ema20, ema_4h_20):
+                if lvl > 0 and 0.0035 <= abs(p - lvl) / p <= 0.026:
+                    return True
+
         # Condition 3: Significant 24h momentum breakout
         if chg >= 4.0:
             return True
@@ -396,48 +518,92 @@ class GeminiAutonomousTrader:
             logger.warning("Could not validate Binance Futures symbols; keeping configured symbols: %s", exc)
             return normalized, []
 
+    def _effective_max_slots(self, equity: Optional[Decimal] = None) -> int:
+        """
+        Determines empirical optimal concurrent slots by capital tier unless explicitly overridden:
+        - Explicit config.single_position_cap_enabled=True -> 1 slot
+        - Ferrari Mode -> config.risk.max_active_signals (default 20)
+        - Adaptive capital slots: < $150 -> 1 slot, $150..<$320 -> 3 slots, >= $320 -> 4 slots
+        """
+        is_ferrari = bool(getattr(self.config, "ferrari_mode_enabled", False))
+        if is_ferrari:
+            return int(getattr(getattr(self.config, "risk", None), "max_active_signals", 20))
+        explicit_single = getattr(self.config, "single_position_cap_enabled", None)
+        if explicit_single is True:
+            return 1
+        adaptive = bool(getattr(getattr(self.config, "execution", None), "adaptive_capital_slots_enabled", True))
+        if adaptive and equity is not None and equity > Decimal("0"):
+            if equity < Decimal("150"):
+                return 1
+            if equity < Decimal("320"):
+                return 3
+            return 4
+        return min(int(getattr(getattr(self.config, "risk", None), "max_active_signals", 3)), 5)
+
     async def get_market_snapshot(self, symbol: str) -> Optional[Dict[str, Any]]:
-        """Collects technical indicators and recent candles for a symbol from Binance."""
+        """
+        Collects genuine multi-timeframe (1H + 2H + 4H + 1D) causal indicators for a symbol from Binance.
+        Excludes forming/unclosed candles via close_time_ms to eliminate lookahead bias.
+        """
         try:
             session = await self.client._get_session()
-            url = f"{self.client.base_url}/fapi/v1/klines?symbol={symbol}&interval=1h&limit=120"
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=8.0)) as resp:
-                if resp.status != 200:
-                    return None
-                klines = await resp.json()
+            url_1h = f"{self.client.base_url}/fapi/v1/klines?symbol={symbol}&interval=1h&limit=121"
+            url_2h = f"{self.client.base_url}/fapi/v1/klines?symbol={symbol}&interval=2h&limit=100"
+            url_4h = f"{self.client.base_url}/fapi/v1/klines?symbol={symbol}&interval=4h&limit=120"
+            url_1d = f"{self.client.base_url}/fapi/v1/klines?symbol={symbol}&interval=1d&limit=220"
 
-            if not klines or len(klines) < 30:
+            async def _fetch_klines(url: str):
+                try:
+                    async with session.get(url, timeout=aiohttp.ClientTimeout(total=8.0)) as resp:
+                        if resp.status == 200:
+                            return await resp.json()
+                except Exception:
+                    return None
                 return None
 
-            opens = [float(k[1]) for k in klines]
-            closes = [float(k[4]) for k in klines]
-            highs = [float(k[2]) for k in klines]
-            lows = [float(k[3]) for k in klines]
-            volumes = [float(k[5]) for k in klines]
+            klines, klines_2h, klines_4h, klines_1d = await asyncio.gather(
+                _fetch_klines(url_1h), _fetch_klines(url_2h), _fetch_klines(url_4h), _fetch_klines(url_1d)
+            )
+            if str(symbol).upper() == "BTCUSDT" and klines_4h:
+                self._last_btc_klines_4h = klines_4h
 
-            current_p = closes[-1]
-            ema20 = calculate_ema(closes, 20)
-            ema50 = calculate_ema(closes, 50)
-            rsi = calculate_rsi(closes, 14)
-            rsi_series = calculate_rsi_series(closes, 14)
-            atr = calculate_atr(highs, lows, closes, 14)
-            k_stoch, d_stoch = calculate_stoch_rsi(closes)
-            mid_bb, upper_bb, lower_bb, pct_b = calculate_bollinger_bands(closes)
-            div = detect_divergence(closes, rsi_series)
-            sweep = detect_liquidity_sweep(highs, lows, closes, opens)
-            ob = detect_order_block(opens, highs, lows, closes)
-            
-            # 4H Macro Trend Alignment (20-bar 4H ~ 80h, 50-bar 4H ~ 120h)
-            ema_4h_20 = calculate_ema(closes, min(len(closes), 80))
-            ema_4h_50 = calculate_ema(closes, min(len(closes), 120))
-            if current_p > ema_4h_50 and ema_4h_20 >= ema_4h_50:
-                trend_4h = "BULLISH"
-            elif current_p < ema_4h_50 and ema_4h_20 <= ema_4h_50:
-                trend_4h = "BEARISH"
-            else:
-                trend_4h = "CHOPPY"
+            if not klines or len(klines) < 35:
+                return None
 
-            # Trend calculation
+            # Drop the last unclosed (forming) candle for indicator purity
+            completed_klines = filter_closed_klines(klines, fallback_drop_min=35)
+            forming_kline = klines[-1]
+
+            c_opens = [float(k[1]) for k in completed_klines]
+            c_highs = [float(k[2]) for k in completed_klines]
+            c_lows = [float(k[3]) for k in completed_klines]
+            c_closes = [float(k[4]) for k in completed_klines]
+            c_volumes = [float(k[5]) for k in completed_klines]
+
+            # Current price can be observed from the live forming candle's latest close/mark
+            current_p = float(forming_kline[4])
+
+            # Pure causal indicators strictly on completed closed bars
+            ema20 = calculate_ema(c_closes, 20)
+            ema50 = calculate_ema(c_closes, 50)
+            rsi = calculate_rsi(c_closes, 14)
+            rsi_series = calculate_rsi_series(c_closes, 14)
+            atr = calculate_atr(c_highs, c_lows, c_closes, 14)
+            k_stoch, d_stoch = calculate_stoch_rsi(c_closes)
+            mid_bb, upper_bb, lower_bb, pct_b = calculate_bollinger_bands(c_closes)
+            div = detect_divergence(c_closes, rsi_series)
+            sweep = detect_liquidity_sweep(c_highs, c_lows, c_closes, c_opens)
+            ob = detect_order_block(c_opens, c_highs, c_lows, c_closes)
+
+            # Genuine 2H/4H/1D trend, ATR(14), ADX(14), Efficiency Ratio, Donchian20, and RS returns
+            bundle_4h = compute_4h_bundle(klines_4h, c_closes, c_highs, c_lows)
+            bundle_2h = compute_2h_bundle(klines_2h)
+            bundle_1d = compute_1d_bundle(klines_1d)
+            ema_4h_20 = bundle_4h["ema_4h_20"]
+            ema_4h_50 = bundle_4h["ema_4h_50"]
+            trend_4h = bundle_4h["trend_4h"]
+
+            # Trend calculation on causal metrics
             if current_p > ema20 > ema50:
                 trend = "STRONG_BULLISH"
             elif current_p > ema20:
@@ -449,19 +615,20 @@ class GeminiAutonomousTrader:
             else:
                 trend = "SIDEWAYS"
 
-            change_24h_pct = ((current_p - closes[-24]) / closes[-24] * 100.0) if len(closes) >= 24 else 0.0
+            change_24h_pct = ((current_p - c_closes[-24]) / c_closes[-24] * 100.0) if len(c_closes) >= 24 else 0.0
 
-            last_open = float(klines[-1][1])
-            last_high = highs[-1]
-            last_low = lows[-1]
+            last_open = c_opens[-1]
+            last_high = c_highs[-1]
+            last_low = c_lows[-1]
+            last_close = c_closes[-1]
             candle_range = last_high - last_low if last_high > last_low else 1e-6
-            upper_wick = last_high - max(last_open, current_p)
-            lower_wick = min(last_open, current_p) - last_low
+            upper_wick = last_high - max(last_open, last_close)
+            lower_wick = min(last_open, last_close) - last_low
             upper_wick_ratio = upper_wick / candle_range
             lower_wick_ratio = lower_wick / candle_range
 
-            vol_ma20 = sum(volumes[-21:-1]) / 20 if len(volumes) >= 21 else volumes[-1]
-            vol_ratio = volumes[-1] / vol_ma20 if vol_ma20 > 0 else 1.0
+            vol_ma20 = sum(c_volumes[-20:]) / 20 if len(c_volumes) >= 20 else c_volumes[-1]
+            vol_ratio = c_volumes[-1] / vol_ma20 if vol_ma20 > 0 else 1.0
 
             tick_size = 0.0001
             try:
@@ -478,7 +645,20 @@ class GeminiAutonomousTrader:
                 "ema50": round(ema50, 6),
                 "ema_4h_20": round(ema_4h_20, 6),
                 "ema_4h_50": round(ema_4h_50, 6),
+                "atr_4h": round(bundle_4h["atr_4h"], 6),
+                "adx_4h": round(bundle_4h["adx_4h"], 2),
+                "er_4h": round(bundle_4h["er_4h"], 4),
+                "chop_4h": bundle_4h.get("chop_4h"),
                 "trend_4h": trend_4h,
+                "ret_7d_vol_adj": bundle_4h["ret_7d_vol_adj"],
+                "ret_14d_vol_adj": bundle_4h["ret_14d_vol_adj"],
+                "donchian_high_20": bundle_4h.get("donchian_high_20", 0.0),
+                "donchian_low_20": bundle_4h.get("donchian_low_20", 0.0),
+                "last_4h_close": bundle_4h.get("last_4h_close", 0.0),
+                "prev_4h_close": bundle_4h.get("prev_4h_close", 0.0),
+                "last_4h_close_ms": bundle_4h.get("last_4h_close_ms", 0),
+                **bundle_2h,
+                **bundle_1d,
                 "rsi_14": round(rsi, 2),
                 "rsi": round(rsi, 2),
                 "atr_14": round(atr, 6),
@@ -489,8 +669,8 @@ class GeminiAutonomousTrader:
                 "vol_ratio": vol_ratio,
                 "upper_wick_ratio": upper_wick_ratio,
                 "lower_wick_ratio": lower_wick_ratio,
-                "recent_high": max(highs[-24:]),
-                "recent_low": min(lows[-24:]),
+                "recent_high": max(c_highs[-24:]),
+                "recent_low": min(c_lows[-24:]),
                 "last_high": last_high,
                 "last_low": last_low,
                 "k_stoch": k_stoch,
@@ -504,7 +684,7 @@ class GeminiAutonomousTrader:
                 "tick_size": tick_size,
                 "recent_candles": [
                     {"open": float(k[1]), "high": float(k[2]), "low": float(k[3]), "close": float(k[4])}
-                    for k in klines[-5:]
+                    for k in completed_klines[-5:]
                 ],
             }
         except Exception as e:
@@ -531,10 +711,11 @@ class GeminiAutonomousTrader:
             self._daily_calls_reset_date = today_utc
 
         prompt = f"""You are an institutional Multi-Agent Trading Committee (Technical Analyst, Bull Researcher, Bear Researcher, Risk Guardian, and Head Trader) operating on Binance USD-M Futures.
-Analyze this 1h market snapshot for {snapshot['symbol']}:
+Analyze this multi-timeframe market snapshot for {snapshot['symbol']}:
 - Current Price: {snapshot['current_price']}
 - Trend: {snapshot['trend']}
-- 4H Macro Trend: {snapshot.get('trend_4h', 'CHOPPY')}
+- 4H Macro Trend: {snapshot.get('trend_4h', 'CHOPPY')} | BTC 4H Trend: {snapshot.get('btc_trend_4h', 'UNKNOWN')}
+- 4H ADX(14): {snapshot.get('adx_4h', 'N/A')} | 14D RS Percentile: {snapshot.get('rs_rank_14d', 'N/A')} | Funding Rate: {snapshot.get('funding_rate', 'N/A')}
 - EMA 20: {snapshot['ema20']}, EMA 50: {snapshot['ema50']}
 - RSI (14): {snapshot['rsi_14']}
 - ATR (14): {snapshot['atr_14']}
@@ -544,8 +725,8 @@ Analyze this 1h market snapshot for {snapshot['symbol']}:
 Follow this strict Dialectical Committee Workflow:
 1. BULL RESEARCHER: Identifies all positive bullish price action signals, support levels, and upward continuation factors.
 2. BEAR RESEARCHER: Identifies all bearish headwinds, resistance walls, RSI exhaustion, or false breakout risks.
-3. RISK GUARDIAN: Evaluates whether a valid trade exists with R:R >= 2.0 and structural Stop Loss between 1.5% and 5.0%. If conflicting or high risk, issue VETO.
-4. HEAD TRADER: Synthesizes the debate. STRICT RULE: Must align with 4H Macro Trend (e.g. if 4H is BEARISH, NEVER approve LONG; if 4H is BULLISH, NEVER approve SHORT). Approves LONG/SHORT only if confidence >= 80% (strictly calibrated to empirical winrate tiers: 90% Trend Continuation, 85% Order Block Retest, 80% Liquidity Sweep) and Risk Guardian approves. Otherwise, reject trade.
+3. RISK GUARDIAN: Evaluates whether a valid trade exists with R:R >= 2.0 and structural Stop Loss between 1.5% and 5.5%. Reject over-crowded funding extremes. If conflicting or high risk, issue VETO.
+4. HEAD TRADER: Synthesizes the debate. STRICT RULE: Must align with Asset 4H Trend AND BTC 4H Trend (never approve Altcoin LONG when BTC 4H is BEARISH/CHOPPY, or SHORT when BTC 4H is BULLISH/CHOPPY). Prefer Maker LIMIT pullback entries. Approves LONG/SHORT only if confidence >= 80% and Risk Guardian approves. Otherwise, reject trade.
 
 5. NEWS & BLACK SWAN SENTINEL: Checks whether there are sudden adverse news, SEC actions, cliff token unlocks, or breaking negative headlines for {snapshot['symbol']}. If high risk or opposing news shock, reject setup or set risk_verdict to VETOED.
 
@@ -560,11 +741,11 @@ Respond with ONLY valid JSON strictly matching this schema:
     "news_assessment": "Vietnamese short assessment of news/catalyst landscape",
     "risk_verdict": "APPROVED" or "VETOED",
     "rationale": "Vietnamese concise synthesis explaining the entry thesis and level invalidation",
-    "entry_price": float (optimal entry price near current price),
+    "entry_price": float (optimal Maker pullback entry price near EMA confluence),
     "stop_loss": float (structural invalidation level),
-    "take_profit_1": float (quick scalp profit lock 0.9R - 1.0R, ~1.0% - 1.5% price move),
-    "take_profit_2": float (trend target 2.0R - 2.5R),
-    "take_profit_3": float (3.5R - 4.5R runner)
+    "take_profit_1": float (1.6R target so 35% profit + fees lock before moving SL to breakeven),
+    "take_profit_2": float (trend target 2.8R),
+    "take_profit_3": float (4.5R runner)
 }}
 If no trade meets >= 80% confidence and R:R >= 2.0, set "has_setup": false and explain reason in "rationale"."""
 
@@ -653,12 +834,17 @@ If no trade meets >= 80% confidence and R:R >= 2.0, set "has_setup": false and e
         return None
 
     def analyze_with_quant_rules(self, snapshot: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Quantum Multi-Admin Brain + Algorithmic Fallback Engine."""
-        # Priority 1: Evaluate against reverse-engineered Admin Archetypes (82% - 88% winrate models)
+        """Quantum Cross-Sectional & Maker-Pullback Engine + Guarded Fallback."""
+        # Priority 1: Evaluate empirically verified Quantum / Hybrid RS Limit Pullback archetypes
         if hasattr(self, "quantum_engine") and self.quantum_engine:
             quantum_setup = self.quantum_engine.evaluate_admin_archetypes(snapshot)
             if quantum_setup and quantum_setup.get("has_setup"):
                 return quantum_setup
+
+        # Legacy 1H Market Fallback (opt-in only; disabled by default to avoid negative-EV taker chasing)
+        enable_legacy = bool(getattr(getattr(self.config, "execution", None), "enable_legacy_breakout_chasers", False))
+        if not enable_legacy:
+            return None
 
         p = snapshot["current_price"]
         ema20 = snapshot["ema20"]
@@ -677,9 +863,9 @@ If no trade meets >= 80% confidence and R:R >= 2.0, set "has_setup": false and e
                 return None
             sl_dist = max(atr * 1.3, p * 0.018)
             sl = p - sl_dist
-            tp1 = p + (sl_dist * 0.95)
-            tp2 = p + (sl_dist * 2.0)
-            tp3 = p + (sl_dist * 3.5)
+            tp1 = p + (sl_dist * 1.60)
+            tp2 = p + (sl_dist * 2.60)
+            tp3 = p + (sl_dist * 4.00)
             return {
                 "has_setup": True,
                 "symbol": sym,
@@ -704,9 +890,9 @@ If no trade meets >= 80% confidence and R:R >= 2.0, set "has_setup": false and e
                 return None
             sl_dist = max(atr * 1.3, p * 0.018)
             sl = p + sl_dist
-            tp1 = p - (sl_dist * 0.95)
-            tp2 = p - (sl_dist * 2.0)
-            tp3 = p - (sl_dist * 3.5)
+            tp1 = p - (sl_dist * 1.60)
+            tp2 = p - (sl_dist * 2.60)
+            tp3 = p - (sl_dist * 4.00)
             return {
                 "has_setup": True,
                 "symbol": sym,
@@ -769,7 +955,7 @@ If no trade meets >= 80% confidence and R:R >= 2.0, set "has_setup": false and e
                         and (not active_perps or d.get("symbol") in active_perps)
                         and d.get("symbol", "").endswith("USDT")
                         and d.get("symbol") not in self.EXCLUDE_SYMBOLS
-                        and float(d.get("quoteVolume", 0) or 0) > 1000000  # Min $1M 24h volume
+                        and float(d.get("quoteVolume", 0) or 0) >= 30000000  # QUANTSMART Liquidity Gate: Min $30M 24h volume to eliminate thin-orderbook slippage
                     ]
                     usdt_pairs.sort(key=lambda x: float(x.get("quoteVolume", 0) or 0), reverse=True)
                     top_symbols = [d["symbol"] for d in usdt_pairs[:max(limit, 100)]]
@@ -812,23 +998,126 @@ If no trade meets >= 80% confidence and R:R >= 2.0, set "has_setup": false and e
         now_str = datetime.now(timezone.utc).isoformat()
         self.last_scan_time = now_str
 
-        # Phase 1: Local CPU Technical Pre-Filter
-        promising_candidates: List[Tuple[float, Dict[str, Any]]] = []
+        # Shock & Macro News Defense ("nằm im" when >= 4.5-sigma shock or emergency crisis news)
+        try:
+            from risk.market_regime_shield import global_market_regime_shield
+            is_halt, halt_reason = global_market_regime_shield.is_volatility_halt_active()
+            if is_halt:
+                logger.warning(f"[SHOCK HALT] Hệ thống đang nằm im tránh bão ({halt_reason}). Bỏ qua quét kèo mới.")
+                self.last_scan_results = []
+                return []
+            if not os.environ.get("PYTEST_CURRENT_TEST") or getattr(self.sentiment_guardian, "_test_force_macro_check", False):
+                macro_halt, macro_reason = await self.sentiment_guardian.assess_emergency_macro_halt()
+                if macro_halt:
+                    global_market_regime_shield.activate_volatility_halt(macro_reason, duration_seconds=7200)
+                    logger.warning(f"[MACRO_SHOCK_HALT] {macro_reason}. Tự động nằm im 2 giờ!")
+                    try:
+                        from telegram.dedicated_bot import get_dedicated_bot
+                        bot = get_dedicated_bot()
+                        if bot and bot.is_configured:
+                            asyncio.create_task(bot.notify_news_shield_event("MACRO_SHOCK_HALT", macro_reason))
+                    except Exception:
+                        pass
+                    self.last_scan_results = []
+                    return []
+
+                exec_cfg_guard = getattr(self.config, "execution", None)
+                if bool(getattr(exec_cfg_guard, "macro_event_guard_enabled", True)):
+                    pre_m = int(getattr(exec_cfg_guard, "macro_event_pre_minutes", 20) or 20)
+                    post_m = int(getattr(exec_cfg_guard, "macro_event_post_minutes", 15) or 15)
+                    ev_blocked, ev_reason, _ = await self.sentiment_guardian.check_macro_event_blackout(
+                        pre_minutes=pre_m,
+                        post_minutes=post_m,
+                    )
+                    if ev_blocked:
+                        logger.warning(f"[MACRO_EVENT_GUARD] {ev_reason}. Tạm ngừng mở lệnh mới quanh giờ ra tin (giữ nguyên SL vị thế đang mở).")
+                        try:
+                            from telegram.dedicated_bot import get_dedicated_bot
+                            bot = get_dedicated_bot()
+                            if bot and bot.is_configured:
+                                asyncio.create_task(bot.notify_news_shield_event("MACRO_EVENT_GUARD", ev_reason))
+                        except Exception:
+                            pass
+                        self.last_scan_results = []
+                        return []
+        except Exception as e_halt:
+            logger.debug(f"Shock halt pre-check notice: {e_halt}")
+
+        # Phase 1: Collect Universe Snapshots + Batch Funding + 24h Volume + BTC Macro Context
+        funding_map = await fetch_funding_rates_map(self.client)
+        vol_map: Dict[str, float] = {}
+        try:
+            tickers = await self.client._request("GET", "/fapi/v1/ticker/24hr")
+            if isinstance(tickers, list):
+                vol_map = {
+                    str(t.get("symbol", "")).upper(): float(t.get("quoteVolume", 0.0) or 0.0)
+                    for t in tickers
+                    if isinstance(t, dict) and t.get("symbol")
+                }
+        except Exception:
+            pass
+
+        all_snapshots: List[Dict[str, Any]] = []
+        btc_snap: Optional[Dict[str, Any]] = None
+        btc_trend_4h: Optional[str] = None
 
         for sym in target_symbols:
             snapshot = await self.get_market_snapshot(sym)
             if not snapshot:
                 continue
+            snapshot["quote_volume_24h"] = vol_map.get(sym, 0.0)
+            if sym == "BTCUSDT":
+                btc_snap = snapshot
+                btc_trend_4h = snapshot.get("trend_4h")
+            if sym in funding_map:
+                snapshot["funding_rate"] = funding_map[sym]
+            all_snapshots.append(snapshot)
             await asyncio.sleep(0.03)  # Gentle 30ms pacing for exchange weight safety
 
-            if self.is_promising_candidate(snapshot):
-                # Calculate technical inflection score
+        if btc_snap is None and all_snapshots:
+            btc_snap = await self.get_market_snapshot("BTCUSDT")
+            if btc_snap:
+                btc_trend_4h = btc_snap.get("trend_4h")
+
+        apply_cross_sectional_rs_ranks(all_snapshots)
+        apply_cross_sectional_breadth(all_snapshots)
+
+        exec_cfg = getattr(self.config, "execution", None)
+        self._last_btc_vol_mult = compute_btc_vol_target_multiplier(
+            self._last_btc_klines_4h,
+            min_mult=float(getattr(exec_cfg, "vol_target_min_mult", 0.65) or 0.65),
+            max_mult=float(getattr(exec_cfg, "vol_target_max_mult", 1.25) or 1.25),
+        )
+
+        champ_mode = bool(
+            getattr(exec_cfg, "hybrid_use_2h_trigger", False)
+            or getattr(exec_cfg, "donchian_breakout_enabled", False)
+        )
+
+        promising_candidates: List[Tuple[float, Dict[str, Any]]] = []
+        for snapshot in all_snapshots:
+            if btc_trend_4h is not None:
+                snapshot["btc_trend_4h"] = btc_trend_4h
+            if btc_snap and btc_snap.get("close_1d") and btc_snap.get("ema_1d_200"):
+                snapshot["btc_close_1d"] = btc_snap["close_1d"]
+                snapshot["btc_ema_1d_200"] = btc_snap["ema_1d_200"]
+            if btc_snap and btc_snap.get("ema_1d_50"):
+                snapshot["btc_ema_1d_50"] = btc_snap["ema_1d_50"]
+            if champ_mode or self.is_promising_candidate(snapshot):
+                if snapshot.get("funding_rate") is not None and snapshot.get("funding_z") is None:
+                    snapshot["funding_z"] = await fetch_funding_history_zscore(
+                        self.client, snapshot["symbol"], snapshot["funding_rate"]
+                    )
                 rsi = snapshot.get("rsi_14", 50.0)
                 chg = abs(snapshot.get("change_24h_pct", 0.0))
-                score = abs(rsi - 50.0) * 1.5 + chg
+                rs14 = snapshot.get("rs_rank_14d")
+                rs_bonus = 0.0
+                if rs14 is not None:
+                    rs_bonus = (float(rs14) if snapshot.get("trend_4h") == "BULLISH" else (1.0 - float(rs14))) * 30.0
+                score = rs_bonus + abs(rsi - 50.0) * 1.2 + chg
                 promising_candidates.append((score, snapshot))
 
-        # Sort promising candidates by inflection score descending
+        # Sort promising candidates by RS + inflection score descending
         promising_candidates.sort(key=lambda x: x[0], reverse=True)
 
         can_query_gemini = (
@@ -836,92 +1125,183 @@ If no trade meets >= 80% confidence and R:R >= 2.0, set "has_setup": false and e
             or (bool(self.gemini_api_key) and not self._gemini_key_invalid and time.time() > self._api_cooldown_until)
         )
 
-        gemini_analyzed_symbols = set()
-        # Phase 2: Send top 3 candidates to Gemini (Argon 4 / 3.6+)
-        if can_query_gemini and promising_candidates:
-            top_for_ai = promising_candidates[:3]
-            for _, snap in top_for_ai:
-                await asyncio.sleep(2.5)  # 2.5s anti-burst throttle
-                ai_setup = await self.analyze_with_gemini(snap, self.gemini_api_key)
-                gemini_analyzed_symbols.add(snap["symbol"])
-                if ai_setup and ai_setup.get("has_setup"):
-                    entry = ai_setup.get("entry_price", 0)
-                    sl = ai_setup.get("stop_loss", 0)
-                    tp2 = ai_setup.get("take_profit_2", 0)
+        quant_covered_symbols = set()
+        # Priority CHAMP_3SL_CLEAN: Evaluate deterministic quant Pullback + Donchian20 across full RS universe first
+        soft_oi_enabled = bool(getattr(exec_cfg, "soft_oi_bonus_enabled", False))
+        if champ_mode:
+            for _, snap in promising_candidates:
+                q_setup = self.analyze_with_quant_rules(snap)
+                if q_setup and q_setup.get("has_setup"):
+                    if q_setup.get("archetype") == "DONCHIAN_20_4H_BREAKOUT":
+                        bar_ms = int(q_setup.get("last_4h_close_ms", 0) or 0)
+                        if bar_ms > 0 and self._donchian_attempted_bar_ms.get(snap["symbol"]) == bar_ms:
+                            continue
+                    if soft_oi_enabled and "oi_24h_pct" not in q_setup:
+                        oi_24h = await fetch_oi_24h_change_pct(self.client, q_setup["symbol"])
+                        apply_soft_oi_telemetry(q_setup, oi_24h, enabled=True)
+                    entry = q_setup.get("entry_price", 0)
+                    sl = q_setup.get("stop_loss", 0)
+                    tp2 = q_setup.get("take_profit_2", 0)
                     risk = abs(entry - sl)
                     reward = abs(tp2 - entry)
                     rr = round(reward / risk, 2) if risk > 0 else 0.0
-                    ai_setup["estimated_rr"] = rr
-                    if rr >= 1.8 and ai_setup.get("confidence", 0) >= self.min_confidence:
-                        setups.append(ai_setup)
+                    q_setup["estimated_rr"] = rr
+                    q_setup["vol_target_mult"] = self._last_btc_vol_mult
+                    q_setup["atr_pct"] = (float(snap.get("atr_14", 0.0) or 0.0) / max(1e-9, float(snap.get("current_price", 1.0)))) * 100.0
+                    if rr >= 1.8 and q_setup.get("confidence", 0) >= self.min_confidence:
+                        setups.append(q_setup)
+                        quant_covered_symbols.add(snap["symbol"])
 
-        # Phase 3: Evaluate remaining promising candidates with Quant Engine Fallback
-        for _, snap in promising_candidates:
-            if snap["symbol"] in gemini_analyzed_symbols:
-                continue
-            q_setup = self.analyze_with_quant_rules(snap)
-            if q_setup and q_setup.get("has_setup"):
-                entry = q_setup.get("entry_price", 0)
-                sl = q_setup.get("stop_loss", 0)
-                tp2 = q_setup.get("take_profit_2", 0)
-                risk = abs(entry - sl)
-                reward = abs(tp2 - entry)
-                rr = round(reward / risk, 2) if risk > 0 else 0.0
-                q_setup["estimated_rr"] = rr
-                if rr >= 1.8 and q_setup.get("confidence", 0) >= self.min_confidence:
-                    setups.append(q_setup)
+        gemini_analyzed_symbols = set()
+        if not champ_mode:
+            # Phase 2 (Legacy / Non-CHAMP mode only): Send top 3 remaining candidates to Gemini
+            if can_query_gemini and promising_candidates:
+                top_for_ai = [(sc, sn) for sc, sn in promising_candidates if sn["symbol"] not in quant_covered_symbols][:3]
+                for _, snap in top_for_ai:
+                    await asyncio.sleep(2.5)  # 2.5s anti-burst throttle
+                    ai_setup = await self.analyze_with_gemini(snap, self.gemini_api_key)
+                    if ai_setup and ai_setup.get("has_setup"):
+                        entry = ai_setup.get("entry_price", 0)
+                        sl = ai_setup.get("stop_loss", 0)
+                        tp2 = ai_setup.get("take_profit_2", 0)
+                        risk = abs(entry - sl)
+                        reward = abs(tp2 - entry)
+                        rr = round(reward / risk, 2) if risk > 0 else 0.0
+                        ai_setup["estimated_rr"] = rr
+                        ai_setup["vol_target_mult"] = self._last_btc_vol_mult
+                        ai_setup["quote_volume_24h"] = float(snap.get("quote_volume_24h", 0.0) or 0.0)
+                        if rr >= 1.8 and ai_setup.get("confidence", 0) >= self.min_confidence:
+                            gemini_analyzed_symbols.add(snap["symbol"])
+                            setups.append(ai_setup)
+
+            # Phase 3: Evaluate remaining promising candidates with Quant Engine Fallback
+            for _, snap in promising_candidates:
+                if snap["symbol"] in gemini_analyzed_symbols or snap["symbol"] in quant_covered_symbols:
+                    continue
+                q_setup = self.analyze_with_quant_rules(snap)
+                if q_setup and q_setup.get("has_setup"):
+                    entry = q_setup.get("entry_price", 0)
+                    sl = q_setup.get("stop_loss", 0)
+                    tp2 = q_setup.get("take_profit_2", 0)
+                    risk = abs(entry - sl)
+                    reward = abs(tp2 - entry)
+                    rr = round(reward / risk, 2) if risk > 0 else 0.0
+                    q_setup["estimated_rr"] = rr
+                    q_setup["vol_target_mult"] = self._last_btc_vol_mult
+                    q_setup["atr_pct"] = (float(snap.get("atr_14", 0.0) or 0.0) / max(1e-9, float(snap.get("current_price", 1.0)))) * 100.0
+                    if rr >= 1.8 and q_setup.get("confidence", 0) >= self.min_confidence:
+                        setups.append(q_setup)
 
         # Phase 4: Quantum Council Deliberation (Adversarial Multi-Agent Review)
         current_positions = []
+        pending_entry_symbols = set()
         if self.client:
             try:
                 current_positions = await self.client.get_open_positions()
             except Exception as e_pos:
                 logger.debug(f"Unable to fetch positions for council deliberation: {e_pos}")
+            try:
+                all_open = await self.client.get_open_orders()
+                pending_entry_symbols = {
+                    str(o.get("symbol", "")).upper()
+                    for o in (all_open or [])
+                    if not o.get("reduceOnly") and o.get("type") == "LIMIT" and o.get("symbol")
+                }
+            except Exception:
+                pass
+
+        open_pos_syms = {
+            str(p.get("symbol", "")).upper()
+            for p in current_positions
+            if abs(float(p.get("positionAmt", 0.0))) > 1e-8 and p.get("symbol")
+        }
+        active_pos_count = len(open_pos_syms | pending_entry_symbols)
+        eq_dec: Optional[Decimal] = None
+        if self.client and hasattr(self.client, "get_account_equity"):
+            try:
+                eq_val = await self.client.get_account_equity()
+                eq_dec = Decimal(str(eq_val))
+            except Exception:
+                eq_dec = None
+        slot_cap = self._effective_max_slots(eq_dec)
+        if active_pos_count >= slot_cap:
+            logger.info(
+                f"[CAPITAL_SLOT_CAP] Đang có {active_pos_count}/{slot_cap} vị thế mở trên sàn. Tạm hoãn mở thêm kèo mới để tối ưu hóa biên lợi nhuận & bảo toàn ký quỹ."
+            )
+            return []
+
+        snap_by_sym = {sn.get("symbol", ""): sn for sn in all_snapshots if isinstance(sn, dict) and sn.get("symbol")}
+        active_syms_all = open_pos_syms | pending_entry_symbols
+        active_don_slots = self._count_active_donchian_slots(active_syms_all)
+        max_don_slots = int(getattr(exec_cfg, "donchian_max_slots", 2) or 2)
+        queued_don_slots = 0
 
         validated_setups: List[Dict[str, Any]] = []
         for s in setups:
             sym = s.get("symbol", "")
-            # Check per-symbol cooldown (Anti-Revenge Trading Buffer 30m)
+            is_don_setup = s.get("archetype") == "DONCHIAN_20_4H_BREAKOUT"
+            if is_don_setup and (active_don_slots + queued_don_slots) >= max_don_slots:
+                logger.info(
+                    f"[DONCHIAN_CAP_SKIP] Bỏ qua {sym} vì đã đạt trần Donchian ({active_don_slots + queued_don_slots}/{max_don_slots})"
+                )
+                skipped_symbols.append(sym)
+                continue
+
+            # Check per-symbol cooldown (Anti-Revenge Trading Buffer 30m / 4h after SL)
             cd_rem = self.get_symbol_cooldown_remaining(sym)
             if cd_rem > 0:
                 logger.info(f"[COOLDOWN SKIP] Bỏ qua {sym} vì đang trong thời gian làm nguội ({cd_rem}s còn lại)")
                 skipped_symbols.append(sym)
                 continue
 
+            is_champ_quant = s.get("archetype") in ("HYBRID_EMA_LIMIT_PULLBACK", "DONCHIAN_20_4H_BREAKOUT")
             try:
-                s["open_positions"] = current_positions
-                s["last_closed_at"] = self.symbol_last_closed.get(sym) or self._get_last_closed_from_db(sym)
-                s["last_trade_opened_at"] = self.last_trade_opened_at
+                council_ctx = dict(snap_by_sym.get(sym, {}))
+                council_ctx.update(s)
+                council_ctx["open_positions"] = current_positions
+                council_ctx["last_closed_at"] = self.symbol_last_closed.get(sym) or self._get_last_closed_from_db(sym)
+                council_ctx["last_trade_opened_at"] = 0.0 if is_champ_quant else self.last_trade_opened_at
                 is_ferrari = bool(getattr(self.config, "ferrari_mode_enabled", False))
-                s["ferrari_mode_enabled"] = is_ferrari
-                s["max_directional_cap"] = 15 if is_ferrari else 3
-                deliberation = await self.council_arbiter.deliberate(sym, s)
-                if not deliberation.is_approved:
-                    logger.warning(
-                        f"[COUNCIL VETO] Hội đồng lượng tử phủ quyết {sym} ({s.get('direction')}): {deliberation.veto_reason}"
-                    )
-                    continue
+                council_ctx["ferrari_mode_enabled"] = is_ferrari
+                council_ctx["max_directional_cap"] = 15 if is_ferrari else 3
+                deliberation = await self.council_arbiter.deliberate(sym, council_ctx)
 
-                # Cập nhật thông số tối ưu từ Hội Đồng Lượng Tử
-                s["confidence"] = deliberation.consensus_score
+                if not deliberation.is_approved:
+                    veto_txt = str(deliberation.veto_reason or "").upper()
+                    is_black_swan_veto = (
+                        "BLACK_SWAN" in veto_txt
+                        or "THIÊN NGA ĐEN" in veto_txt
+                        or "CẢNH BÁO ĐỎ" in veto_txt
+                        or (
+                            getattr(deliberation, "sentiment_sentinel", None) is not None
+                            and str(getattr(deliberation.sentiment_sentinel, "vote", "")).upper().endswith("VETO")
+                        )
+                    )
+                    if is_black_swan_veto or not is_champ_quant:
+                        logger.warning(
+                            f"[COUNCIL VETO] Hội đồng lượng tử phủ quyết {sym} ({s.get('direction')}): {deliberation.veto_reason}"
+                        )
+                        continue
+                    logger.info(
+                        f"[CHAMP_QUANT_OVERRIDE] Giữ kèo deterministic {sym} ({s.get('archetype')}) qua đánh giá mềm Council ({deliberation.veto_reason})"
+                    )
+
                 s["council_transcript"] = deliberation.transcript
                 s["council_debate_html"] = getattr(deliberation, "debate_html", "")
                 s["deliberation"] = deliberation
-                if deliberation.trade_parameters:
-                    if "leverage" in deliberation.trade_parameters:
-                        s["leverage"] = deliberation.trade_parameters["leverage"]
-                    if "stop_loss" in deliberation.trade_parameters:
-                        s["stop_loss"] = deliberation.trade_parameters["stop_loss"]
-                    if "take_profit_1" in deliberation.trade_parameters:
-                        s["take_profit_1"] = deliberation.trade_parameters["take_profit_1"]
-                    if "take_profit_2" in deliberation.trade_parameters:
-                        s["take_profit_2"] = deliberation.trade_parameters["take_profit_2"]
-                    if "take_profit_3" in deliberation.trade_parameters:
-                        s["take_profit_3"] = deliberation.trade_parameters["take_profit_3"]
+                if not is_champ_quant:
+                    s["confidence"] = deliberation.consensus_score
+                    if deliberation.trade_parameters:
+                        for k_param in ("leverage", "stop_loss", "take_profit_1", "take_profit_2", "take_profit_3"):
+                            if k_param in deliberation.trade_parameters:
+                                s[k_param] = deliberation.trade_parameters[k_param]
+                if is_don_setup:
+                    queued_don_slots += 1
                 validated_setups.append(s)
             except Exception as e_delib:
                 logger.debug(f"Council deliberation error on {sym}: {e_delib}")
+                if is_don_setup:
+                    queued_don_slots += 1
                 validated_setups.append(s)
 
         # Sort by confidence descending
@@ -1032,11 +1412,32 @@ If no trade meets >= 80% confidence and R:R >= 2.0, set "has_setup": false and e
                 "reason": f"GLOBAL_INTERVAL: Chế độ An Toàn đang giãn cách 15 phút giữa 2 lệnh (còn {global_cd_rem}s). Bật Ferrari Mode hoặc đợi hết đếm lùi.",
             }
 
+        # Volatility / Macro Shock Halt Gate ("nằm im", blocks new entries during active crisis)
+        try:
+            from risk.market_regime_shield import global_market_regime_shield
+            is_halt, halt_reason = global_market_regime_shield.is_volatility_halt_active()
+            if is_halt:
+                return {"status": "SKIPPED", "reason": f"VOLATILITY_HALT_SKIPPED: {halt_reason}"}
+        except Exception:
+            pass
+
         # Sentinel Black-Swan Gate
         try:
             sent_gate = await self.sentiment_guardian.analyze_symbol_sentiment(sym, direction)
             if getattr(sent_gate.verdict, "value", str(sent_gate.verdict)) == "REJECTED_BLACK_SWAN":
                 reason_str = sent_gate.reasons[0] if sent_gate.reasons else "Cảnh báo thiên nga đen"
+                try:
+                    from telegram.dedicated_bot import get_dedicated_bot
+                    bot = get_dedicated_bot()
+                    if bot and bot.is_configured:
+                        asyncio.create_task(
+                            bot.notify_news_shield_event(
+                                "BLACK_SWAN_VETO",
+                                f"{sym} ({direction}): {reason_str}",
+                            )
+                        )
+                except Exception:
+                    pass
                 return {"status": "SKIPPED", "reason": f"Bị chặn bởi Bộ Lọc Tin Tức Thiên Nga Đen: {reason_str}"}
         except Exception:
             pass
@@ -1052,25 +1453,51 @@ If no trade meets >= 80% confidence and R:R >= 2.0, set "has_setup": false and e
         if entry_check <= 0 or (direction == "LONG" and not (sl_check < entry_check < tp_check[0] <= tp_check[1] <= tp_check[2])) or (direction == "SHORT" and not (sl_check > entry_check > tp_check[0] >= tp_check[1] >= tp_check[2])):
             return {"status": "ERROR", "reason": "Quan hệ Entry/SL/TP không hợp lệ"}
 
-        # Check existing open positions
+        # Check existing open positions & equity for adaptive capital-tier slots
+        try:
+            equity = Decimal(str(await self.client.get_account_equity()))
+        except Exception as exc:
+            return {"status": "ERROR", "reason": f"Không thể xác minh equity: {exc}"}
+        if not equity.is_finite() or equity <= 0:
+            return {"status": "ERROR", "reason": "Equity không hợp lệ hoặc bằng 0"}
+
         try:
             positions = await self.client.get_open_positions()
-            if any(p.get("symbol") == sym and float(p.get("positionAmt", 0)) != 0 for p in (positions or [])):
+            all_open_orders_acct = await self.client.get_open_orders() if hasattr(self.client, "get_open_orders") else []
+            open_pos_syms = {
+                str(p.get("symbol", "")).upper()
+                for p in (positions or [])
+                if abs(float(p.get("positionAmt", 0))) > 1e-8 and p.get("symbol")
+            }
+            pending_lim_syms = {
+                str(o.get("symbol", "")).upper()
+                for o in (all_open_orders_acct or [])
+                if not o.get("reduceOnly") and o.get("type") == "LIMIT" and o.get("symbol")
+            }
+            active_count = len(open_pos_syms | pending_lim_syms)
+            if sym in open_pos_syms:
                 return {"status": "SKIPPED", "reason": f"Dang co vi the {sym} tren san"}
+            if sym in pending_lim_syms:
+                return {"status": "SKIPPED", "reason": f"Dang co lenh LIMIT cho khop {sym} tren san"}
             is_ferrari = getattr(self.config, "ferrari_mode_enabled", False)
-            if is_ferrari:
-                limit = int(getattr(self.config.risk, "max_active_signals", 20))
-            else:
-                limit = min(int(getattr(self.config.risk, "max_active_signals", 3)), 5)
-            active_count = len([p for p in (positions or []) if float(p.get("positionAmt", 0)) != 0])
+            limit = self._effective_max_slots(equity)
             if active_count >= limit:
-                mode_label = "Ferrari Mode" if is_ferrari else "Chế độ An Toàn"
-                return {"status": "SKIPPED", "reason": f"Đã đạt hạn mức tối đa {limit} vị thế đồng thời ({active_count}/{limit}) của {mode_label} để bảo toàn ký quỹ"}
+                mode_label = "Ferrari Mode" if is_ferrari else "Quản trị vốn CHAMP_3SL_CLEAN"
+                return {"status": "SKIPPED", "reason": f"Đã đạt hạn mức tối đa {limit} vị thế/chờ khớp đồng thời ({active_count}/{limit}) của {mode_label} để bảo toàn ký quỹ"}
+
+            if str(setup.get("archetype") or "") == "DONCHIAN_20_4H_BREAKOUT":
+                max_don_slots = int(getattr(getattr(self.config, "execution", None), "donchian_max_slots", 2) or 2)
+                active_don_slots = self._count_active_donchian_slots(open_pos_syms | pending_lim_syms)
+                if active_don_slots >= max_don_slots:
+                    return {
+                        "status": "SKIPPED",
+                        "reason": f"DONCHIAN_CAP_VETO: Đã đạt trần tối đa {max_don_slots} vị thế Donchian đồng thời ({active_don_slots}/{max_don_slots}) để chừa slot cho Pullback.",
+                    }
 
             # Directional Exposure Cap (Tuyệt đối tối đa 3 cùng chiều để triệt tiêu rủi ro quét râu hàng loạt)
             open_longs = len([p for p in (positions or []) if float(p.get("positionAmt", 0)) > 0])
             open_shorts = len([p for p in (positions or []) if float(p.get("positionAmt", 0)) < 0])
-            max_directional = 3 if is_ferrari else 2
+            max_directional = 4 if is_ferrari else 3
             if direction == "SHORT" and open_shorts >= max_directional:
                 return {
                     "status": "SKIPPED",
@@ -1108,15 +1535,15 @@ If no trade meets >= 80% confidence and R:R >= 2.0, set "has_setup": false and e
 
         sl_p = _round_tick(sl_p, price_filter)
 
-        # Protect against Binance PERCENT_PRICE limits (typical max 14% deviation from entry)
+        # Protect against extreme Binance PERCENT_PRICE limits while preserving full 4.5R-5.5R swing TP2/TP3 targets
         if setup.get("direction") == "LONG":
-            tp1_p = min(tp1_p, entry_p * Decimal("1.14"))
-            tp2_p = min(tp2_p, entry_p * Decimal("1.14"))
-            tp3_p = min(tp3_p, entry_p * Decimal("1.14"))
+            tp1_p = min(tp1_p, entry_p * Decimal("1.45"))
+            tp2_p = min(tp2_p, entry_p * Decimal("1.45"))
+            tp3_p = min(tp3_p, entry_p * Decimal("1.45"))
         else:
-            tp1_p = max(tp1_p, entry_p * Decimal("0.86"))
-            tp2_p = max(tp2_p, entry_p * Decimal("0.86"))
-            tp3_p = max(tp3_p, entry_p * Decimal("0.86"))
+            tp1_p = max(tp1_p, entry_p * Decimal("0.55"))
+            tp2_p = max(tp2_p, entry_p * Decimal("0.55"))
+            tp3_p = max(tp3_p, entry_p * Decimal("0.55"))
 
         tp1_p = _round_tick(tp1_p, price_filter)
         tp2_p = _round_tick(tp2_p, price_filter)
@@ -1148,36 +1575,71 @@ If no trade meets >= 80% confidence and R:R >= 2.0, set "has_setup": false and e
         order_side = OrderSide.BUY if side == PositionSide.LONG else OrderSide.SELL
         close_side = OrderSide.SELL if side == PositionSide.LONG else OrderSide.BUY
 
-        # Sizing: 5.0% in Ferrari Mode, 1.5% in Safe Mode
-        try:
-            equity = Decimal(str(await self.client.get_account_equity()))
-        except Exception as exc:
-            return {"status": "ERROR", "reason": f"Không thể xác minh equity: {exc}"}
-        if not equity.is_finite() or equity <= 0:
-            return {"status": "ERROR", "reason": "Equity không hợp lệ hoặc bằng 0"}
-        # V2.9 Calibrated Risk Budget: Khống chế rủi ro mỗi lệnh tối đa 1.8% NAV (Ferrari) hoặc 1.2% NAV (An Toàn)
-        # Triệt tiêu hoàn toàn nghịch lý "Lỗ 3$ nhưng Thắng chỉ 0.3$"
-        safe_risk = Decimal(str(getattr(getattr(self.config, "risk", None), "risk_per_signal_pct", "1.5"))) / Decimal("100")
-        risk_pct = Decimal("0.018") if is_ferrari else min(Decimal("0.012"), max(Decimal("0.006"), safe_risk))
+        # Calibrated Risk Budget:
+        # - CHAMP_3SL_CLEAN Vol-Targeting mode: base risk_per_signal_pct (2.0%) * BTC Vol-Target [0.65..1.25] * Tail-ATR * Smooth Total-Eq DD [0.45..1.0], capped at max_calibrated_risk_pct (2.5%)
+        # - Legacy mode fallback: Ferrari 1.8%, Single <= 1.5%, Multi <= 1.2%
+        risk_cfg = getattr(self.config, "risk", None)
+        exec_cfg = getattr(self.config, "execution", None)
+        safe_risk = Decimal(str(getattr(risk_cfg, "risk_per_signal_pct", "1.5"))) / Decimal("100")
+        vol_targeting_on = bool(getattr(exec_cfg, "vol_targeting_enabled", False))
+        if vol_targeting_on:
+            vol_mult = Decimal(str(setup.get("vol_target_mult") or getattr(self, "_last_btc_vol_mult", 1.0) or 1.0))
+            v_min = Decimal(str(getattr(exec_cfg, "vol_target_min_mult", 0.65) or 0.65))
+            v_max = Decimal(str(getattr(exec_cfg, "vol_target_max_mult", 1.25) or 1.25))
+            vol_mult = max(v_min, min(v_max, vol_mult))
+            atr_pct = Decimal(str(setup.get("atr_pct", 0.0) or 0.0))
+            tail_mult = Decimal("0.85") if atr_pct > Decimal("5.0") else Decimal("1.0")
+            dd_mult = self._get_smooth_dd_multiplier(equity)
+            max_calib = Decimal(str(getattr(exec_cfg, "max_calibrated_risk_pct", 2.5) or 2.5)) / Decimal("100")
+            risk_pct = min(max_calib, max(Decimal("0.005"), safe_risk * vol_mult * tail_mult * dd_mult))
+        else:
+            max_safe_risk = Decimal("0.015") if limit <= 1 else Decimal("0.012")
+            risk_pct = Decimal("0.018") if is_ferrari else min(max_safe_risk, max(Decimal("0.006"), safe_risk))
+
         risk_budget = equity * risk_pct
         dollar_sl_dist = abs(entry_p - sl_p)
         raw_qty = (risk_budget / dollar_sl_dist).quantize(step_size)
         total_qty = max(filter_info.min_qty, raw_qty)
 
-        # Institutional Notional Cap: Small accounts cannot exceed 1.5x NAV (~110$ on 75$ NAV) per position
-        # Triệt hạ vĩnh viễn bẫy SL hẹp nhồi khối lượng khổng lồ như DOGE (270 USDT Notional)
-        max_notional_cap = equity * Decimal("1.50")
+        # Institutional Notional Cap:
+        # Small accounts (< $150) stay guarded at 1.5x NAV; normal accounts ($150+ / $5,000 demo) use configured max_notional_multiplier (default 4.0x).
+        notional_mult = Decimal("1.50") if equity < Decimal("150") else Decimal(str(getattr(risk_cfg, "max_notional_multiplier", "4.0") or "4.0"))
+        max_notional_cap = equity * notional_mult
         if total_qty * entry_p > max_notional_cap:
             clamped_qty = (max_notional_cap / entry_p).quantize(step_size)
             if clamped_qty >= filter_info.min_qty:
                 total_qty = clamped_qty
-                logger.info(f"🛡️ [INSTITUTIONAL SIZING] Khóa trần vị thế {sym} xuống {total_qty * entry_p:.2f}$ (Trần 1.5x NAV)")
+                logger.info(f"🛡️ [INSTITUTIONAL SIZING] Khóa trần vị thế {sym} xuống {total_qty * entry_p:.2f}$ (Trần {notional_mult}x NAV)")
 
-        # Ensure notional meets minimum 5 USDT
+        # Avoid stacking duplicate pending LIMIT orders on the same symbol across scans
+        try:
+            open_sym_orders = await self.client.get_open_orders(sym)
+            if any(not o.get("reduceOnly") and o.get("type") == "LIMIT" for o in (open_sym_orders or [])):
+                return {"status": "SKIPPED", "reason": f"Dang co lenh LIMIT cho khop {sym} tren san"}
+        except Exception:
+            pass
+
+        # Ensure notional meets minimum threshold without blowing up small accounts
         if total_qty * entry_p < filter_info.min_notional:
-            total_qty = (filter_info.min_notional / entry_p).quantize(step_size)
-            if total_qty * entry_p < filter_info.min_notional:
-                total_qty += step_size
+            min_req_qty = (filter_info.min_notional / entry_p).quantize(step_size)
+            if min_req_qty * entry_p < filter_info.min_notional:
+                min_req_qty += step_size
+            total_qty = max(filter_info.min_qty, min_req_qty)
+
+        use_limit_entry = str(setup.get("entry_order_type", "MARKET")).upper() == "LIMIT"
+
+        # Small-account protection: in Safe Mode or Limit Pullback, never let Binance minNotional/minQty force >1.75x risk budget
+        actual_risk = total_qty * dollar_sl_dist
+        if (not is_ferrari or use_limit_entry) and (
+            actual_risk > risk_budget * Decimal("1.75") or total_qty * entry_p > max_notional_cap * Decimal("1.15")
+        ):
+            return {
+                "status": "SKIPPED",
+                "reason": (
+                    f"SMALL_CAP_MIN_NOTIONAL_VETO: {sym} minQty/minNotional ({total_qty * entry_p:.2f}$) "
+                    f"gay rui ro ${actual_risk:.2f} > 1.75x ngan sach (${risk_budget:.2f})"
+                ),
+            }
 
         # Account configuration is part of safety gate, not best effort.
         try:
@@ -1192,294 +1654,361 @@ If no trade meets >= 80% confidence and R:R >= 2.0, set "has_setup": false and e
         sig_id = f"sig_ai_{sym}_{uuid.uuid4().hex[:6]}"
         now_iso = datetime.now(timezone.utc).isoformat()
         GeminiAutonomousTrader.in_flight_symbols.add(sym)
-
-        # 1. Market Entry
-        ent_cid = f"ent_{sig_id[:8]}_{uuid.uuid4().hex[:4]}"
         try:
-            ent_resp = await self.client.create_standard_order(
-                symbol=sym,
-                side=order_side,
-                order_type=OrderType.MARKET,
-                quantity=total_qty,
-                client_order_id=ent_cid,
-                reduce_only=False,
-            )
-            filled_order_id = str(ent_resp.get("orderId"))
-            if not filled_order_id:
-                raise RuntimeError("Sàn không trả về orderId cho lệnh Entry")
-        except Exception as exc:
-            GeminiAutonomousTrader.in_flight_symbols.discard(sym)
-            return {"status": "ERROR", "reason": f"Đặt Entry thất bại: {exc}"}
+            limit_price = _round_tick(entry_p, price_filter) if use_limit_entry else None
+            order_type_choice = OrderType.LIMIT if use_limit_entry else OrderType.MARKET
 
-        await asyncio.sleep(0.3)
-        pos = await self.client.get_position(sym)
-        actual_amt = abs(Decimal(str(pos.get("positionAmt", "0")))) if pos else Decimal("0")
-        real_entry_p = Decimal(str(pos.get("entryPrice", entry_p))) if pos else entry_p
-        if actual_amt <= Decimal("0"):
-            GeminiAutonomousTrader.in_flight_symbols.discard(sym)
-            return {"status": "ERROR", "reason": "Entry không tạo vị thế trên sàn"}
-        total_qty = min(total_qty, actual_amt)
-
-        # Ghi nhận ngay lập tức tín hiệu vào DB để luồng đối chiếu Reconciliation không coi đây là vị thế mồ côi
-        if self.signal_repo and self.db:
+            # 1. Market or Maker Post-Only (GTX) Pullback Limit Entry
+            ent_cid = f"ent_{sig_id[:8]}_{uuid.uuid4().hex[:4]}"
             try:
-                with self.db.get_connection() as conn:
-                    ai_chat_id = -999001
-                    ai_msg_id = int(time.time() * 1000)
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO messages (
-                            chat_id, message_id, sender_id, telegram_timestamp, received_at,
-                            raw_text, normalized_text
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (ai_chat_id, ai_msg_id, ai_chat_id, now_iso, now_iso, f"AI Autonomous Signal: {sym} {side.value}", f"AI Autonomous Signal: {sym} {side.value}")
-                    )
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO signals (
-                            signal_id, chat_id, message_id, symbol, side, state,
-                            entry_mode, entries_json, stop_loss, take_profits_json,
-                            leverage, margin_mode, risk_pct, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            sig_id, ai_chat_id, ai_msg_id, sym, side.value,
-                            "OPEN_PROTECTED", "SINGLE", json.dumps([str(real_entry_p)]),
-                            float(sl_p), json.dumps([str(tp1_p), str(tp2_p), str(tp3_p)]), safe_lev,
-                            "CROSSED", float(risk_pct * Decimal("100")), now_iso, now_iso
-                        )
-                    )
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO orders (
-                            client_order_id, signal_id, symbol, side, order_type,
-                            price, quantity, is_reduce_only, is_algo, exchange_order_id,
-                            status, filled_quantity, avg_fill_price, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            ent_cid, sig_id, sym, order_side.value, "MARKET",
-                            float(real_entry_p), float(total_qty), 0, 0, filled_order_id,
-                            "FILLED", float(total_qty), float(real_entry_p), now_iso, now_iso
-                        )
-                    )
-            except Exception as e_db:
-                logger.warning(f"Immediate DB save warning: {e_db}")
+                ent_resp = await self.client.create_standard_order(
+                    symbol=sym,
+                    side=order_side,
+                    order_type=order_type_choice,
+                    quantity=total_qty,
+                    price=limit_price,
+                    client_order_id=ent_cid,
+                    reduce_only=False,
+                    post_only=use_limit_entry,
+                )
+                filled_order_id = str(ent_resp.get("orderId"))
+                if not filled_order_id:
+                    raise RuntimeError("Sàn không trả về orderId cho lệnh Entry")
+            except Exception as exc:
+                err_txt = str(exc)
+                if use_limit_entry and ("-5022" in err_txt or "POST_ONLY" in err_txt.upper()):
+                    if str(setup.get("archetype") or "") == "DONCHIAN_20_4H_BREAKOUT" and int(setup.get("last_4h_close_ms", 0) or 0) > 0:
+                        self._donchian_attempted_bar_ms[sym] = int(setup["last_4h_close_ms"])
+                    return {"status": "SKIPPED", "reason": f"GTX_POST_ONLY_REJECTED: Giá {sym} đã chạm vượt limit {limit_price}, hủy để tránh Taker fee"}
+                return {"status": "ERROR", "reason": f"Đặt Entry thất bại: {exc}"}
 
-        # 2. Protective Algo STOP_MARKET Order (100% Volume)
-        sl_cid = f"sl_{sig_id[:8]}_{uuid.uuid4().hex[:4]}"
-        try:
-            sl_resp = await self.client.create_algo_order(
-                symbol=sym,
-                side=close_side,
-                order_type=OrderType.STOP_MARKET,
-                trigger_price=sl_p,
-                quantity=total_qty,
-                client_algo_id=sl_cid,
-                close_position=False,
-                reduce_only=True,
-            )
-        except Exception as exc:
+            await asyncio.sleep(0.3)
+            pos = await self.client.get_position(sym)
+            actual_amt = abs(Decimal(str(pos.get("positionAmt", "0")))) if pos else Decimal("0")
+            real_entry_p = Decimal(str(pos.get("entryPrice", entry_p))) if (pos and actual_amt > Decimal("0")) else (limit_price or entry_p)
+
+            archetype_tag = str(setup.get("archetype") or "HYBRID_EMA_LIMIT_PULLBACK")
+            if use_limit_entry and actual_amt <= Decimal("0"):
+                if self.signal_repo and self.db:
+                    try:
+                        with self.db.get_connection() as conn:
+                            ai_chat_id = -999001
+                            ai_msg_id = self._next_ai_msg_id()
+                            conn.execute(
+                                """
+                                INSERT OR IGNORE INTO messages (
+                                    chat_id, message_id, sender_id, telegram_timestamp, received_at,
+                                    raw_text, normalized_text
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (ai_chat_id, ai_msg_id, ai_chat_id, now_iso, now_iso, f"AI Autonomous Limit ({archetype_tag}): {sym} {side.value}", f"AI Autonomous Limit ({archetype_tag}): {sym} {side.value}"),
+                            )
+                            conn.execute(
+                                """
+                                INSERT OR REPLACE INTO signals (
+                                    signal_id, chat_id, message_id, symbol, side, state,
+                                    entry_mode, entries_json, stop_loss, take_profits_json,
+                                    leverage, margin_mode, risk_pct, created_at, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    sig_id, ai_chat_id, ai_msg_id, sym, side.value,
+                                    "ENTRY_PENDING", "SINGLE", json.dumps([str(real_entry_p)]),
+                                    float(sl_p), json.dumps([str(tp1_p), str(tp2_p), str(tp3_p)]), safe_lev,
+                                    "CROSSED", float(risk_pct * Decimal("100")), now_iso, now_iso,
+                                ),
+                            )
+                            conn.execute(
+                                """
+                                INSERT OR REPLACE INTO orders (
+                                    client_order_id, signal_id, symbol, side, order_type,
+                                    price, quantity, is_reduce_only, is_algo, exchange_order_id,
+                                    status, filled_quantity, avg_fill_price, created_at, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    ent_cid, sig_id, sym, order_side.value, "LIMIT",
+                                    float(real_entry_p), float(total_qty), 0, 0, filled_order_id,
+                                    "NEW", 0.0, None, now_iso, now_iso,
+                                ),
+                            )
+                            conn.execute(
+                                """
+                                INSERT INTO signal_timeline (signal_id, timestamp, event_type, description, payload_json)
+                                VALUES (?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    sig_id, now_iso, "AI_LIMIT_PULLBACK_PLACED",
+                                    f"Dat lenh Limit ({archetype_tag}) {side.value} {total_qty} {sym} @ {real_entry_p} (cho khop)",
+                                    json.dumps({"source": setup.get("source"), "archetype": archetype_tag, "confidence": setup.get("confidence")}),
+                                ),
+                            )
+                    except Exception as e_db:
+                        logger.warning(f"Pending limit DB save warning: {e_db}")
+
+                if archetype_tag == "DONCHIAN_20_4H_BREAKOUT" and int(setup.get("last_4h_close_ms", 0) or 0) > 0:
+                    self._donchian_attempted_bar_ms[sym] = int(setup["last_4h_close_ms"])
+                self.record_trade_opened(sym)
+                return {
+                    "status": "PENDING",
+                    "signal_id": sig_id,
+                    "symbol": sym,
+                    "side": side.value,
+                    "entry_order_type": "LIMIT",
+                    "entry_price": float(real_entry_p),
+                    "quantity": float(total_qty),
+                    "leverage": safe_lev,
+                    "stop_loss": float(sl_p),
+                    "take_profits": [float(tp1_p), float(tp2_p), float(tp3_p)],
+                    "rationale": setup.get("rationale"),
+                    "confidence": setup.get("confidence"),
+                    "source": setup.get("source"),
+                    "risk_pct": round(float(risk_pct * Decimal("100")), 3),
+                }
+
+            if actual_amt <= Decimal("0"):
+                return {"status": "ERROR", "reason": "Entry không tạo vị thế trên sàn"}
+            total_qty = min(total_qty, actual_amt)
+
+            # Ghi nhận ngay lập tức tín hiệu vào DB để luồng đối chiếu Reconciliation không coi đây là vị thế mồ côi
+            ai_msg_id = self._next_ai_msg_id()
+            if self.signal_repo and self.db:
+                try:
+                    with self.db.get_connection() as conn:
+                        ai_chat_id = -999001
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO messages (
+                                chat_id, message_id, sender_id, telegram_timestamp, received_at,
+                                raw_text, normalized_text
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (ai_chat_id, ai_msg_id, ai_chat_id, now_iso, now_iso, f"AI Autonomous Signal ({archetype_tag}): {sym} {side.value}", f"AI Autonomous Signal ({archetype_tag}): {sym} {side.value}")
+                        )
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO signals (
+                                signal_id, chat_id, message_id, symbol, side, state,
+                                entry_mode, entries_json, stop_loss, take_profits_json,
+                                leverage, margin_mode, risk_pct, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                sig_id, ai_chat_id, ai_msg_id, sym, side.value,
+                                "OPEN_PROTECTED", "SINGLE", json.dumps([str(real_entry_p)]),
+                                float(sl_p), json.dumps([str(tp1_p), str(tp2_p), str(tp3_p)]), safe_lev,
+                                "CROSSED", float(risk_pct * Decimal("100")), now_iso, now_iso
+                            )
+                        )
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO orders (
+                                client_order_id, signal_id, symbol, side, order_type,
+                                price, quantity, is_reduce_only, is_algo, exchange_order_id,
+                                status, filled_quantity, avg_fill_price, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                ent_cid, sig_id, sym, order_side.value, "MARKET",
+                                float(real_entry_p), float(total_qty), 0, 0, filled_order_id,
+                                "FILLED", float(total_qty), float(real_entry_p), now_iso, now_iso
+                            )
+                        )
+                except Exception as e_db:
+                    logger.warning(f"Immediate DB save warning: {e_db}")
+
+            # 2. Protective Algo STOP_MARKET Order (100% Volume)
+            sl_cid = f"sl_{sig_id[:8]}_{uuid.uuid4().hex[:4]}"
             try:
-                await self.client.create_standard_order(
+                sl_resp = await self.client.create_algo_order(
                     symbol=sym,
                     side=close_side,
-                    order_type=OrderType.MARKET,
+                    order_type=OrderType.STOP_MARKET,
+                    trigger_price=sl_p,
                     quantity=total_qty,
-                    client_order_id=f"emg_{sig_id[:8]}_{uuid.uuid4().hex[:4]}",
+                    client_algo_id=sl_cid,
+                    close_position=False,
                     reduce_only=True,
                 )
-            except Exception as cleanup_exc:
-                return {"status": "ERROR", "reason": f"Đặt SL thất bại; emergency close cũng thất bại: {cleanup_exc}"}
-            try:
-                pos_after_close = await self.client.get_position(sym)
-                residual = abs(Decimal(str(pos_after_close.get("positionAmt", "0")))) if pos_after_close else Decimal("0")
-                if residual > Decimal("0"):
-                    return {"status": "ERROR", "reason": f"Đặt SL thất bại; emergency close chưa xác nhận vị thế về 0 (còn {residual})"}
-            except Exception as verify_exc:
-                return {"status": "ERROR", "reason": f"Đặt SL thất bại; không xác minh được emergency close: {verify_exc}"}
-            return {"status": "ERROR", "reason": f"Đặt SL thất bại; đã đóng khẩn cấp vị thế: {exc}"}
-        sl_algo_id = str(sl_resp.get("algoId"))
+            except Exception as exc:
+                try:
+                    await self.client.create_standard_order(
+                        symbol=sym,
+                        side=close_side,
+                        order_type=OrderType.MARKET,
+                        quantity=total_qty,
+                        client_order_id=f"emg_{sig_id[:8]}_{uuid.uuid4().hex[:4]}",
+                        reduce_only=True,
+                    )
+                except Exception as cleanup_exc:
+                    return {"status": "ERROR", "reason": f"Đặt SL thất bại; emergency close cũng thất bại: {cleanup_exc}"}
+                try:
+                    pos_after_close = await self.client.get_position(sym)
+                    residual = abs(Decimal(str(pos_after_close.get("positionAmt", "0")))) if pos_after_close else Decimal("0")
+                    if residual > Decimal("0"):
+                        return {"status": "ERROR", "reason": f"Đặt SL thất bại; emergency close chưa xác nhận vị thế về 0 (còn {residual})"}
+                except Exception as verify_exc:
+                    return {"status": "ERROR", "reason": f"Đặt SL thất bại; không xác minh được emergency close: {verify_exc}"}
+                return {"status": "ERROR", "reason": f"Đặt SL thất bại; đã đóng khẩn cấp vị thế: {exc}"}
+            sl_algo_id = str(sl_resp.get("algoId"))
 
-        # 3. Smart Multi-Tier Take Profit Orders (respecting min_notional)
-        total_notional = total_qty * real_entry_p
-        min_notional = getattr(filter_info, "min_notional", Decimal("5.0"))
-        if min_notional <= Decimal("0"):
-            min_notional = Decimal("5.0")
+            # 3. Smart Multi-Tier Take Profit Orders (40/30/30 for Donchian, 35/35/30 for Pullback, respecting min_notional)
+            total_notional = total_qty * real_entry_p
+            min_notional = getattr(filter_info, "min_notional", Decimal("5.0"))
+            if min_notional <= Decimal("0"):
+                min_notional = Decimal("5.0")
 
-        if total_notional >= Decimal("3.5") * min_notional:
-            # 35 / 35 / 30 Take Profit Orders
-            tp1_qty = (total_qty * Decimal("0.35")).quantize(step_size)
-            tp2_qty = (total_qty * Decimal("0.35")).quantize(step_size)
-            tp3_qty = total_qty - (tp1_qty + tp2_qty)
-            if tp3_qty * tp3_p >= min_notional and tp3_qty >= filter_info.min_qty:
-                tps_to_place = [
-                    (1, tp1_p, tp1_qty),
-                    (2, tp2_p, tp2_qty),
-                    (3, tp3_p, tp3_qty),
-                ]
-            else:
+            tp1_pct_cfg = setup.get("tp1_pct_override")
+            if tp1_pct_cfg is None:
+                tp1_pct_cfg = float(getattr(exec_cfg, "tp1_target_weight_pct", 35.0) or 35.0)
+            if total_notional >= Decimal("3.5") * min_notional:
+                if float(tp1_pct_cfg) == 40.0:
+                    w1, w2 = Decimal("0.40"), Decimal("0.30")
+                elif float(tp1_pct_cfg) == 50.0:
+                    w1, w2 = Decimal("0.50"), Decimal("0.30")
+                else:
+                    w1, w2 = Decimal("0.35"), Decimal("0.35")
+                tp1_qty = (total_qty * w1).quantize(step_size)
+                tp2_qty = (total_qty * w2).quantize(step_size)
+                tp3_qty = total_qty - (tp1_qty + tp2_qty)
+                if tp3_qty * tp3_p >= min_notional and tp3_qty >= filter_info.min_qty:
+                    tps_to_place = [
+                        (1, tp1_p, tp1_qty),
+                        (2, tp2_p, tp2_qty),
+                        (3, tp3_p, tp3_qty),
+                    ]
+                else:
+                    tp1_qty = (total_qty * Decimal("0.50")).quantize(step_size)
+                    tp2_qty = total_qty - tp1_qty
+                    tps_to_place = [
+                        (1, tp1_p, tp1_qty),
+                        (2, tp2_p, tp2_qty),
+                    ]
+            elif total_notional >= Decimal("2.1") * min_notional:
                 tp1_qty = (total_qty * Decimal("0.50")).quantize(step_size)
                 tp2_qty = total_qty - tp1_qty
-                tps_to_place = [
-                    (1, tp1_p, tp1_qty),
-                    (2, tp2_p, tp2_qty),
-                ]
-        elif total_notional >= Decimal("2.1") * min_notional:
-            # 50 / 50 Take Profit Orders
-            tp1_qty = (total_qty * Decimal("0.50")).quantize(step_size)
-            tp2_qty = total_qty - tp1_qty
-            if tp2_qty * tp2_p >= min_notional and tp2_qty >= filter_info.min_qty:
-                tps_to_place = [
-                    (1, tp1_p, tp1_qty),
-                    (2, tp2_p, tp2_qty),
-                ]
+                if tp2_qty * tp2_p >= min_notional and tp2_qty >= filter_info.min_qty:
+                    tps_to_place = [
+                        (1, tp1_p, tp1_qty),
+                        (2, tp2_p, tp2_qty),
+                    ]
+                else:
+                    tps_to_place = [
+                        (1, tp1_p, total_qty),
+                    ]
             else:
                 tps_to_place = [
                     (1, tp1_p, total_qty),
                 ]
-        else:
-            # Single conservative Take Profit at TP1 (cautious, high probability)
-            tps_to_place = [
-                (1, tp1_p, total_qty),
-            ]
 
-        placed_tps = []
-        try:
-            for idx, tp_px, tp_vol in tps_to_place:
-                tp_px = _round_tick(tp_px, price_filter)
-                tp_vol = (tp_vol // step_size) * step_size
-                if tp_vol < filter_info.min_qty or (tp_vol * tp_px < filter_info.min_notional):
-                    raise RuntimeError(f"TP{idx} không đạt minQty/minNotional; từ chối vị thế thiếu bảo vệ")
-                tp_cid = f"tp_{sig_id[:8]}_{idx}_{uuid.uuid4().hex[:4]}"
-                tp_resp = await self.client.create_standard_order(
-                    symbol=sym,
-                    side=close_side,
-                    order_type=OrderType.LIMIT,
-                    quantity=tp_vol,
-                    price=tp_px,
-                    client_order_id=tp_cid,
-                    reduce_only=True,
-                )
-                placed_tps.append({
-                    "client_order_id": tp_cid,
-                    "order_id": str(tp_resp.get("orderId")),
-                    "price": float(tp_px),
-                    "quantity": float(tp_vol),
-                })
-        except Exception as exc:
-            logger.warning(f"Lỗi khi đặt lệnh Take Profit cho {sym}: {exc}. Vị thế vẫn được bảo vệ bởi Stop Loss {sl_p}.")
-
-        # 4. Save to Database
-        if self.signal_repo and self.db:
+            placed_tps = []
             try:
-                with self.db.get_connection() as conn:
-                    # Parent Message record to satisfy Foreign Key constraints
-                    ai_chat_id = -999001
-                    ai_msg_id = int(time.time() * 1000)
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO messages (
-                            chat_id, message_id, sender_id, telegram_timestamp, received_at,
-                            raw_text, normalized_text
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            ai_chat_id,
-                            ai_msg_id,
-                            ai_chat_id,
-                            now_iso,
-                            now_iso,
-                            f"AI Autonomous Signal: {sym} {side.value}",
-                            f"AI Autonomous Signal: {sym} {side.value}",
-                        ),
+                for idx, tp_px, tp_vol in tps_to_place:
+                    tp_px = _round_tick(tp_px, price_filter)
+                    tp_vol = (tp_vol // step_size) * step_size
+                    if tp_vol < filter_info.min_qty or (tp_vol * tp_px < filter_info.min_notional):
+                        raise RuntimeError(f"TP{idx} không đạt minQty/minNotional; từ chối vị thế thiếu bảo vệ")
+                    tp_cid = f"tp_{sig_id[:8]}_{idx}_{uuid.uuid4().hex[:4]}"
+                    tp_resp = await self.client.create_standard_order(
+                        symbol=sym,
+                        side=close_side,
+                        order_type=OrderType.LIMIT,
+                        quantity=tp_vol,
+                        price=tp_px,
+                        client_order_id=tp_cid,
+                        reduce_only=True,
                     )
+                    placed_tps.append({
+                        "client_order_id": tp_cid,
+                        "order_id": str(tp_resp.get("orderId")),
+                        "price": float(tp_px),
+                        "quantity": float(tp_vol),
+                    })
+            except Exception as exc:
+                logger.warning(f"Lỗi khi đặt lệnh Take Profit cho {sym}: {exc}. Vị thế vẫn được bảo vệ bởi Stop Loss {sl_p}.")
 
-                    # Signals table (ON CONFLICT update to prevent duplicate key error)
-                    tps_saved_json = json.dumps([str(tp_item[1]) for tp_item in tps_to_place])
-                    conn.execute(
-                        """
-                        INSERT INTO signals (
-                            signal_id, chat_id, message_id, symbol, side, state,
-                            entry_mode, entries_json, stop_loss, take_profits_json,
-                            leverage, margin_mode, risk_pct, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(signal_id) DO UPDATE SET
-                            take_profits_json = excluded.take_profits_json,
-                            stop_loss = excluded.stop_loss,
-                            state = excluded.state,
-                            updated_at = excluded.updated_at
-                        """,
-                        (
-                            sig_id,
-                            ai_chat_id,
-                            ai_msg_id,
-                            sym,
-                            side.value,
-                            "OPEN_PROTECTED",
-                            "SINGLE",
-                            json.dumps([str(real_entry_p)]),
-                            float(sl_p),
-                            tps_saved_json,
-                            safe_lev,
-                            "CROSSED",
-                            float(risk_pct * Decimal("100")),
-                            now_iso,
-                            now_iso,
-                        ),
-                    )
+            # 4. Save to Database
+            if self.signal_repo and self.db:
+                try:
+                    with self.db.get_connection() as conn:
+                        ai_chat_id = -999001
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO messages (
+                                chat_id, message_id, sender_id, telegram_timestamp, received_at,
+                                raw_text, normalized_text
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                ai_chat_id,
+                                ai_msg_id,
+                                ai_chat_id,
+                                now_iso,
+                                now_iso,
+                                f"AI Autonomous Signal: {sym} {side.value}",
+                                f"AI Autonomous Signal: {sym} {side.value}",
+                            ),
+                        )
 
-                    # Entry order
-                    conn.execute(
-                        """
-                        INSERT INTO orders (
-                            client_order_id, signal_id, symbol, side, order_type,
-                            price, quantity, is_reduce_only, is_algo, exchange_order_id,
-                            status, filled_quantity, avg_fill_price, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(client_order_id) DO UPDATE SET
-                            exchange_order_id = excluded.exchange_order_id,
-                            status = excluded.status,
-                            filled_quantity = excluded.filled_quantity,
-                            avg_fill_price = excluded.avg_fill_price,
-                            updated_at = excluded.updated_at
-                        """,
-                        (
-                            ent_cid, sig_id, sym, order_side.value, "MARKET",
-                            float(real_entry_p), float(total_qty), 0, 0, filled_order_id,
-                            "FILLED", float(total_qty), float(real_entry_p), now_iso, now_iso,
-                        ),
-                    )
+                        tps_saved_json = json.dumps([str(tp_item[1]) for tp_item in tps_to_place])
+                        conn.execute(
+                            """
+                            INSERT INTO signals (
+                                signal_id, chat_id, message_id, symbol, side, state,
+                                entry_mode, entries_json, stop_loss, take_profits_json,
+                                leverage, margin_mode, risk_pct, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(signal_id) DO UPDATE SET
+                                take_profits_json = excluded.take_profits_json,
+                                stop_loss = excluded.stop_loss,
+                                state = excluded.state,
+                                updated_at = excluded.updated_at
+                            """,
+                            (
+                                sig_id,
+                                ai_chat_id,
+                                ai_msg_id,
+                                sym,
+                                side.value,
+                                "OPEN_PROTECTED",
+                                "SINGLE",
+                                json.dumps([str(real_entry_p)]),
+                                float(sl_p),
+                                tps_saved_json,
+                                safe_lev,
+                                "CROSSED",
+                                float(risk_pct * Decimal("100")),
+                                now_iso,
+                                now_iso,
+                            ),
+                        )
 
-                    # SL order
-                    conn.execute(
-                        """
-                        INSERT INTO orders (
-                            client_order_id, signal_id, symbol, side, order_type,
-                            trigger_price, quantity, is_reduce_only, is_algo, exchange_order_id,
-                            status, filled_quantity, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(client_order_id) DO UPDATE SET
-                            exchange_order_id = excluded.exchange_order_id,
-                            status = excluded.status,
-                            filled_quantity = excluded.filled_quantity,
-                            updated_at = excluded.updated_at
-                        """,
-                        (
-                            sl_cid, sig_id, sym, close_side.value, "STOP_MARKET",
-                            float(sl_p), float(total_qty), 1, 1, sl_algo_id,
-                            "NEW", 0.0, now_iso, now_iso,
-                        ),
-                    )
-
-                    # TP orders
-                    for tp in placed_tps:
                         conn.execute(
                             """
                             INSERT INTO orders (
                                 client_order_id, signal_id, symbol, side, order_type,
                                 price, quantity, is_reduce_only, is_algo, exchange_order_id,
+                                status, filled_quantity, avg_fill_price, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(client_order_id) DO UPDATE SET
+                                exchange_order_id = excluded.exchange_order_id,
+                                status = excluded.status,
+                                filled_quantity = excluded.filled_quantity,
+                                avg_fill_price = excluded.avg_fill_price,
+                                updated_at = excluded.updated_at
+                            """,
+                            (
+                                ent_cid, sig_id, sym, order_side.value, order_type_choice.value,
+                                float(real_entry_p), float(total_qty), 0, 0, filled_order_id,
+                                "FILLED", float(total_qty), float(real_entry_p), now_iso, now_iso,
+                            ),
+                        )
+
+                        conn.execute(
+                            """
+                            INSERT INTO orders (
+                                client_order_id, signal_id, symbol, side, order_type,
+                                trigger_price, quantity, is_reduce_only, is_algo, exchange_order_id,
                                 status, filled_quantity, created_at, updated_at
                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             ON CONFLICT(client_order_id) DO UPDATE SET
@@ -1489,97 +2018,132 @@ If no trade meets >= 80% confidence and R:R >= 2.0, set "has_setup": false and e
                                 updated_at = excluded.updated_at
                             """,
                             (
-                                tp["client_order_id"], sig_id, sym, close_side.value, "LIMIT",
-                                tp["price"], tp["quantity"], 1, 0, tp["order_id"],
+                                sl_cid, sig_id, sym, close_side.value, "STOP_MARKET",
+                                float(sl_p), float(total_qty), 1, 1, sl_algo_id,
                                 "NEW", 0.0, now_iso, now_iso,
                             ),
                         )
 
-                    # Timeline event
-                    conn.execute(
-                        """
-                        INSERT INTO signal_timeline (signal_id, timestamp, event_type, description, payload_json)
-                        VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (
-                            sig_id,
-                            now_iso,
-                            "AI_AUTONOMOUS_TRADE_EXECUTED",
-                            f"Gemini Quant AI tu dong khop {side.value} {total_qty} {sym} @ {real_entry_p}. Ly do: {setup.get('rationale')} (Do tin cay: {setup.get('confidence')}% | Nguon: {setup.get('source')})",
-                            json.dumps({"source": setup.get("source"), "confidence": setup.get("confidence")}),
-                        ),
-                    )
-            except Exception as e_db:
-                logger.error(f"Error persisting AI signal to database: {e_db}")
+                        for tp in placed_tps:
+                            conn.execute(
+                                """
+                                INSERT INTO orders (
+                                    client_order_id, signal_id, symbol, side, order_type,
+                                    price, quantity, is_reduce_only, is_algo, exchange_order_id,
+                                    status, filled_quantity, created_at, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT(client_order_id) DO UPDATE SET
+                                    exchange_order_id = excluded.exchange_order_id,
+                                    status = excluded.status,
+                                    filled_quantity = excluded.filled_quantity,
+                                    updated_at = excluded.updated_at
+                                """,
+                                (
+                                    tp["client_order_id"], sig_id, sym, close_side.value, "LIMIT",
+                                    tp["price"], tp["quantity"], 1, 0, tp["order_id"],
+                                    "NEW", 0.0, now_iso, now_iso,
+                                ),
+                            )
 
-        try:
-            from services.alert_service import AlertLevel, AlertService
-            AlertService.get_instance().add_alert(
-                AlertLevel.INFO,
-                f"🚀 VÀO LỆNH AI: {sym} {side.value}",
-                f"Đã khớp {side.value} {total_qty} {sym} @ {real_entry_p} | SL: {sl_p} | TP1: {tp1_p}. Độ tin cậy: {setup.get('confidence')}%",
-                "AI_QUANT",
-            )
-            # Phát sóng trực tiếp Tranh Biện Hội Đồng Lượng Tử AI lên Telegram
-            debate_html = setup.get("council_debate_html")
-            if not debate_html and "deliberation" in setup:
-                debate_html = getattr(setup["deliberation"], "debate_html", "")
-            if debate_html:
-                alert_svc = AlertService.get_instance()
-                if hasattr(alert_svc, "_notifier") and alert_svc._notifier:
-                    notifier = alert_svc._notifier
-                    if hasattr(notifier, "send_debate"):
-                        asyncio.create_task(notifier.send_debate(debate_html))
-                    elif hasattr(notifier, "notify"):
-                        asyncio.create_task(notifier.notify(debate_html, parse_mode="html"))
-        except Exception as e_broadcast:
-            logger.debug(f"Debate broadcast notification failed: {e_broadcast}")
+                        conn.execute(
+                            """
+                            INSERT INTO signal_timeline (signal_id, timestamp, event_type, description, payload_json)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (
+                                sig_id,
+                                now_iso,
+                                "AI_AUTONOMOUS_TRADE_EXECUTED",
+                                f"Gemini Quant AI tu dong khop {side.value} {total_qty} {sym} @ {real_entry_p}. Ly do: {setup.get('rationale')} (Do tin cay: {setup.get('confidence')}% | Nguon: {setup.get('source')})",
+                                json.dumps({"source": setup.get("source"), "archetype": archetype_tag, "confidence": setup.get("confidence")}),
+                            ),
+                        )
+                except Exception as e_db:
+                    logger.error(f"Error persisting AI signal to database: {e_db}")
 
-        # Ghi nhận thời điểm mở lệnh để áp dụng Global Trade Interval 15m
-        self.record_trade_opened(sym)
+            try:
+                from services.alert_service import AlertLevel, AlertService
+                AlertService.get_instance().add_alert(
+                    AlertLevel.INFO,
+                    f"🚀 VÀO LỆNH AI: {sym} {side.value}",
+                    f"Đã khớp {side.value} {total_qty} {sym} @ {real_entry_p} | SL: {sl_p} | TP1: {tp1_p}. Độ tin cậy: {setup.get('confidence')}%",
+                    "AI_QUANT",
+                )
+                debate_html = setup.get("council_debate_html")
+                if not debate_html and "deliberation" in setup:
+                    debate_html = getattr(setup["deliberation"], "debate_html", "")
+                if debate_html:
+                    alert_svc = AlertService.get_instance()
+                    if hasattr(alert_svc, "_notifier") and alert_svc._notifier:
+                        notifier = alert_svc._notifier
+                        if hasattr(notifier, "send_debate"):
+                            asyncio.create_task(notifier.send_debate(debate_html))
+                        elif hasattr(notifier, "notify"):
+                            asyncio.create_task(notifier.notify(debate_html, parse_mode="html"))
+            except Exception as e_broadcast:
+                logger.debug(f"Debate broadcast notification failed: {e_broadcast}")
 
-        GeminiAutonomousTrader.in_flight_symbols.discard(sym)
-        return {
-            "status": "SUCCESS",
-            "signal_id": sig_id,
-            "symbol": sym,
-            "side": side.value,
-            "entry_price": float(real_entry_p),
-            "quantity": float(total_qty),
-            "leverage": safe_lev,
-            "stop_loss": float(sl_p),
-            "take_profits": [float(tp_item[1]) for tp_item in tps_to_place],
-            "rationale": setup.get("rationale"),
-            "confidence": setup.get("confidence"),
-            "source": setup.get("source"),
-        }
+            self.record_trade_opened(sym)
+
+            return {
+                "status": "SUCCESS",
+                "signal_id": sig_id,
+                "symbol": sym,
+                "side": side.value,
+                "entry_price": float(real_entry_p),
+                "quantity": float(total_qty),
+                "leverage": safe_lev,
+                "stop_loss": float(sl_p),
+                "take_profits": [float(tp_item[1]) for tp_item in tps_to_place],
+                "rationale": setup.get("rationale"),
+                "confidence": setup.get("confidence"),
+                "source": setup.get("source"),
+                "risk_pct": round(float(risk_pct * Decimal("100")), 3),
+            }
+        finally:
+            GeminiAutonomousTrader.in_flight_symbols.discard(sym)
 
     async def scan_and_auto_trade(self) -> Dict[str, Any]:
-        """Runs one full autonomous scan cycle and executes the highest-conviction setup."""
+        """Runs one full autonomous scan cycle and fills available Top-N slots safely."""
         setups = await self.scan_market()
         scan_meta = {
             "skipped_symbols": self.last_scan_skipped_symbols,
             "symbol_validation_error": self.last_scan_symbol_validation_error,
         }
         if not setups:
-            return {"scanned": len(self.watchlist), "setups_found": 0, "executed": None, **scan_meta}
+            return {"scanned": len(self.watchlist), "setups_found": 0, "executed": None, "executed_list": [], **scan_meta}
 
-        # Filter setups with confidence >= min_confidence
         valid_setups = [s for s in setups if s.get("confidence", 0) >= self.min_confidence]
         if not valid_setups:
-            return {"scanned": len(self.watchlist), "setups_found": len(setups), "executed": None, **scan_meta}
+            return {"scanned": len(self.watchlist), "setups_found": len(setups), "executed": None, "executed_list": [], **scan_meta}
 
-        # Pick top setup
+        executed_list: List[Dict[str, Any]] = []
         best_setup = valid_setups[0]
-        exec_res = None
+        first_res: Optional[Dict[str, Any]] = None
+
         if self.enabled and not self._execution_gate_reason():
-            exec_res = await self.execute_setup(best_setup)
+            champ_multi = bool(
+                getattr(getattr(self.config, "execution", None), "hybrid_use_2h_trigger", False)
+                or getattr(getattr(self.config, "execution", None), "donchian_breakout_enabled", False)
+            )
+            for idx_cand, cand in enumerate(valid_setups):
+                # Allow same-scan multi-slot Limit placement in CHAMP_3SL_CLEAN while still checking first trade gate cleanly
+                res = await self.execute_setup(cand, bypass_cooldown=(champ_multi and idx_cand > 0 and len(executed_list) > 0))
+                if first_res is None:
+                    first_res = res
+                if res and res.get("status") in ("SUCCESS", "PENDING"):
+                    executed_list.append(res)
+                    best_setup = cand
+                    continue
+                if res and "hạn mức tối đa" in str(res.get("reason", "")):
+                    break
 
         return {
             "scanned": len(self.watchlist),
             "setups_found": len(setups),
             "best_setup": best_setup,
-            "executed": exec_res,
+            "executed": executed_list[0] if executed_list else first_res,
+            "executed_list": executed_list,
             **scan_meta,
         }
 

@@ -38,6 +38,8 @@ def calculate_tp_weights(tp_count: int, tp1_pct: Any = Decimal("50.0")) -> List[
             return [Decimal("0.200"), Decimal("0.400"), Decimal("0.400")]
         if tp1_w == Decimal("0.350"):
             return [Decimal("0.350"), Decimal("0.350"), Decimal("0.300")]
+        if tp1_w == Decimal("0.400"):
+            return [Decimal("0.400"), Decimal("0.300"), Decimal("0.300")]
         tp2_w = (remainder * Decimal("0.60")).quantize(Decimal("0.001"))
         tp3_w = remainder - tp2_w
         return [tp1_w, tp2_w, tp3_w]
@@ -65,6 +67,7 @@ class RiskPolicy(BaseModel):
     margin_mode: MarginMode = MarginMode.CROSSED
     target_margin_pct: Decimal = Decimal("5.0")
     max_margin_per_trade_pct: Decimal = Decimal("7.0")
+    max_notional_multiplier: Decimal = Decimal("4.0")
     signal_max_age_seconds: int = 300
     entry_order_ttl_seconds: int = 900
     breakeven_after_tp1_default: bool = True
@@ -102,6 +105,35 @@ class ExecutionPolicyConfig(BaseModel):
     min_rr_tp1: Decimal = Decimal("1.50")
     sl_failure_emergency_close_timeout_seconds: int = 5
     allow_below_pattern_as_valid: bool = False
+    strict_be_after_tp1_only: bool = True
+    soft_be_enabled: bool = False
+    soft_be_r_multiple: Decimal = Decimal("0.45")
+    stale_position_timeout_hours: float = 0.0
+    enable_legacy_breakout_chasers: bool = False
+    adaptive_capital_slots_enabled: bool = True
+    emergency_shock_defense_enabled: bool = True
+    shock_defense_keep_sl_positions: bool = False
+    early_invalidation_cut_enabled: bool = True
+    ai_pullback_entry_ttl_seconds: int = 36000
+    ai_donchian_entry_ttl_seconds: int = 43200
+    donchian_breakout_enabled: bool = False
+    hybrid_use_2h_trigger: bool = False
+    vol_targeting_enabled: bool = False
+    vol_target_min_mult: float = 0.65
+    vol_target_max_mult: float = 1.25
+    max_calibrated_risk_pct: float = 2.5
+    smooth_dd_throttle_enabled: bool = False
+    choppiness_filter_enabled: bool = False
+    choppiness_max_threshold: float = 55.0
+    taker_flow_filter_enabled: bool = False
+    soft_oi_bonus_enabled: bool = False
+    donchian_max_slots: int = 2
+    champ_allow_btc_trade: bool = False
+    volatility_halt_sigma: float = 4.5
+    volatility_halt_cooldown_seconds: int = 14400
+    macro_event_guard_enabled: bool = True
+    macro_event_pre_minutes: int = 20
+    macro_event_post_minutes: int = 15
 
     @field_validator("entry_range_policy", mode="before")
     @classmethod
